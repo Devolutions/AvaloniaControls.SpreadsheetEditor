@@ -44,13 +44,13 @@ public sealed class ClipboardTests
             grid.SelectCell(new CellAddress(9, 3));
             await Dispatcher.UIThread.InvokeAsync(static () => { }, DispatcherPriority.SystemIdle);
             window.UpdateLayout();
-            Canvas cells = grid.GetVisualDescendants().OfType<Canvas>()
-                .Single(canvas => canvas.Children.OfType<Border>().Any(border => border.Tag is CellAddress));
+            Canvas columnHeaders = grid.GetVisualDescendants().OfType<Canvas>()
+                .Single(canvas => canvas.Children.OfType<Border>().Any(border => border.Tag is 0 && border.Child is TextBlock { Text: "A" }));
             int resets = 0;
-            cells.Children.CollectionChanged += (_, args) =>
+            columnHeaders.Children.CollectionChanged += (_, args) =>
             {
                 if (args.Action == NotifyCollectionChangedAction.Remove &&
-                    args.OldItems!.OfType<Border>().Any(border => border.Tag is CellAddress(0, 0))) resets++;
+                    args.OldItems!.OfType<Border>().Any(border => border.Tag is 0 && border.Child is TextBlock { Text: "A" })) resets++;
             };
             string text = string.Join('\n', Enumerable.Range(0, 3).Select(row =>
                 string.Join('\t', Enumerable.Range(0, 13).Select(column => $"Long Excel cell value {row}-{column}"))));
@@ -72,13 +72,13 @@ public sealed class ClipboardTests
         await WithEditor(async (editor, window, grid) =>
         {
             grid.SelectCell(new CellAddress(9, 3));
-            Canvas canvas = grid.GetVisualDescendants().OfType<Canvas>()
-                .Single(canvas => canvas.Children.OfType<Border>().Any(border => border.Tag is CellAddress));
+            Canvas columnHeaders = grid.GetVisualDescendants().OfType<Canvas>()
+                .Single(canvas => canvas.Children.OfType<Border>().Any(border => border.Tag is 0 && border.Child is TextBlock { Text: "A" }));
             int repaints = 0;
-            canvas.Children.CollectionChanged += (_, args) =>
+            columnHeaders.Children.CollectionChanged += (_, args) =>
             {
                 if (args.Action == NotifyCollectionChangedAction.Remove &&
-                    args.OldItems!.OfType<Border>().Any(border => border.Tag is CellAddress(0, 0))) repaints++;
+                    args.OldItems!.OfType<Border>().Any(border => border.Tag is 0 && border.Child is TextBlock { Text: "A" })) repaints++;
             };
             string cells = string.Concat(Enumerable.Range(0, 13).Select(column =>
                 $"<td class=xl65 x:num=0.485>{column + 1}</td>"));

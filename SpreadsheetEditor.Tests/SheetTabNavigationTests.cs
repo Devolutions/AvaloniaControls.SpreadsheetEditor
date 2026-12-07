@@ -8,7 +8,9 @@ using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
 using Avalonia.Headless;
 using Avalonia.Headless.XUnit;
+using Avalonia.Input;
 using Avalonia.Interactivity;
+using Avalonia.Media;
 using Avalonia.Threading;
 using SpreadsheetEditor.Controls.Models;
 using SpreadsheetEditor.Controls.Localization;
@@ -20,6 +22,55 @@ namespace SpreadsheetEditor.Tests;
 
 public sealed class SheetTabNavigationTests
 {
+    [AvaloniaFact]
+    public async Task ColoredTabsKeepTheirBoundsAndCompleteAFirstClickAcrossPreviewPromotion()
+    {
+        Color summaryColor = Color.FromRgb(0x35, 0x65, 0xA4);
+        Color operationsColor = Color.FromRgb(0x96, 0xC7, 0x64);
+        using MemoryStream source = new();
+        EditorControl editor = new();
+        editor.LoadWorkbook(new[]
+        {
+            ("Summary", new SheetData { TabColor = summaryColor, Cells = new[] { new[] { CellData.Plain("overview") } } }),
+            ("Operations", new SheetData { TabColor = operationsColor, Cells = new[] { new[] { CellData.Plain("operations") } } }),
+            ("Archive", new SheetData { Cells = new[] { new[] { CellData.Plain("archive") } } }),
+        });
+        editor.SaveXlsx(source);
+        source.Position = 0;
+        Window window = new() { Content = editor, Width = 900, Height = 550 };
+        window.Show();
+        try
+        {
+            await editor.OpenXlsxAsync(source);
+            var summaryPreview = editor.ViewModel;
+            StackPanel strip = editor.FindControl<StackPanel>("SheetTabs")!;
+            Button[] buttons = strip.Children.OfType<Button>().ToArray();
+            Assert.Equal(new[] { "Summary", "Operations", "Archive" }, buttons.Select(button => Assert.IsType<TextBlock>(button.Content).Text));
+            Assert.Equal(summaryColor, Assert.IsAssignableFrom<ISolidColorBrush>(buttons[0].BorderBrush).Color);
+            Assert.Equal(operationsColor, Assert.IsAssignableFrom<ISolidColorBrush>(buttons[1].Background).Color);
+            window.UpdateLayout();
+            window.CaptureRenderedFrame();
+            Rect[] bounds = buttons.Select(button => button.Bounds).ToArray();
+
+            Button operations = buttons[1];
+            Point click = operations.TranslatePoint(new Point(operations.Bounds.Width / 2, operations.Bounds.Height / 2), window)!.Value;
+            window.MouseDown(click, MouseButton.Left);
+            await Until(() => !ReferenceEquals(editor.ViewModel, summaryPreview));
+            await Frame(window);
+            Assert.Equal(buttons, strip.Children.OfType<Button>());
+
+            window.MouseUp(click, MouseButton.Left);
+            await Until(() => editor.ViewModel.Name == "Operations" && !editor.FindControl<SpreadsheetEditor.Controls.SpreadsheetGrid>("Grid")!.ReadOnly);
+            await Frame(window);
+            Assert.Equal(buttons, strip.Children.OfType<Button>());
+            Assert.Equal(bounds, buttons.Select(button => button.Bounds));
+            Assert.Equal(summaryColor, Assert.IsAssignableFrom<ISolidColorBrush>(buttons[0].Background).Color);
+            Assert.Equal(operationsColor, Assert.IsAssignableFrom<ISolidColorBrush>(operations.BorderBrush).Color);
+            Assert.Equal("operations", editor.ViewModel.Rows[0].Cells[0].Text);
+        }
+        finally { await Close(editor, window); }
+    }
+
     [AvaloniaFact]
     public async Task HiddenFirstSheetOpensTheFirstVisibleSheetAndFinishesLoading()
     {
@@ -195,6 +246,13 @@ public sealed class SheetTabNavigationTests
         await Dispatcher.UIThread.InvokeAsync(() => { }, DispatcherPriority.SystemIdle);
         window.UpdateLayout(); window.CaptureRenderedFrame();
         await Dispatcher.UIThread.InvokeAsync(() => { }, DispatcherPriority.SystemIdle);
+    }
+
+    private static async Task Until(Func<bool> done)
+    {
+        Stopwatch timeout = Stopwatch.StartNew();
+        while (!done() && timeout.Elapsed < TimeSpan.FromSeconds(10)) await Task.Delay(10);
+        Assert.True(done());
     }
 
     private static async Task Close(EditorControl editor, Window window)

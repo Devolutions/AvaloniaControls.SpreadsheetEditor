@@ -76,6 +76,33 @@
                     <Setter Property="BorderThickness" Value="1" />
                 </Style>
             </ControlTheme>
+            <ControlTheme x:Key="SheetTabButtonTheme" TargetType="Button">
+                <Setter Property="Focusable" Value="False" />
+                <Setter Property="Height" Value="26" />
+                <Setter Property="Padding" Value="10,3" />
+                <Setter Property="CornerRadius" Value="4" />
+                <Setter Property="BorderThickness" Value="1,2,1,0" />
+                <Setter Property="Template">
+                    <ControlTemplate>
+                        <ContentPresenter x:Name="PART_ContentPresenter"
+                                          Background="{TemplateBinding Background}"
+                                          BorderBrush="{TemplateBinding BorderBrush}"
+                                          BorderThickness="{TemplateBinding BorderThickness}"
+                                          CornerRadius="{TemplateBinding CornerRadius}"
+                                          Content="{TemplateBinding Content}"
+                                          Foreground="{TemplateBinding Foreground}"
+                                          Padding="{TemplateBinding Padding}"
+                                          HorizontalContentAlignment="Center"
+                                          VerticalContentAlignment="Center" />
+                    </ControlTemplate>
+                </Setter>
+                <Style Selector="^:pointerover:not(:disabled)">
+                    <Setter Property="Opacity" Value="0.9" />
+                </Style>
+                <Style Selector="^:pressed">
+                    <Setter Property="Opacity" Value="0.78" />
+                </Style>
+            </ControlTheme>
             <!-- Own both toolbar themes: hosts may replace Button while leaving ToggleButton on
                  another theme, and an icon's explicit color bypasses the host's disabled foreground. -->
             <ControlTheme x:Key="ToolbarButtonTheme" TargetType="Button" BasedOn="{StaticResource CompactButtonTheme}">

@@ -12,6 +12,7 @@ using Avalonia.Headless.XUnit;
 using Avalonia.Interactivity;
 using Avalonia.Media;
 using Avalonia.Themes.Fluent;
+using Avalonia.Threading;
 using Avalonia.VisualTree;
 
 using ClosedXML.Excel;
@@ -47,6 +48,50 @@ public sealed class TestAppBuilder
 
 public sealed class WorkbookTests
 {
+    [AvaloniaFact]
+    public async Task LoadedWorksheetKeepsTheScrollPositionOfItsPreview()
+    {
+        using MemoryStream source = new();
+        using (XLWorkbook workbook = new())
+        {
+            IXLWorksheet sheet = workbook.AddWorksheet("Preview");
+            sheet.Cell(1, 1).Value = "first";
+            sheet.Cell(400, 25).Value = "last";
+            workbook.SaveAs(source);
+        }
+        source.Position = 0;
+
+        EditorControl editor = new();
+        Window window = new() { Content = editor, Width = 700, Height = 520 };
+        window.Show();
+        try
+        {
+            await editor.OpenXlsxAsync(source);
+            var preview = editor.ViewModel;
+            Assert.True(preview.RowCount < 400);
+            window.UpdateLayout();
+            SpreadsheetGrid grid = editor.FindControl<SpreadsheetGrid>("Grid")!;
+            ScrollViewer scroll = grid.GetVisualDescendants().OfType<ScrollViewer>()
+                .OrderByDescending(viewer => viewer.Extent.Width * viewer.Extent.Height).First();
+            Vector offset = new(80, 96);
+            scroll.Offset = offset;
+            Assert.Equal(offset, scroll.Offset);
+
+            Stopwatch timeout = Stopwatch.StartNew();
+            while (ReferenceEquals(preview, editor.ViewModel) && timeout.Elapsed < TimeSpan.FromSeconds(10))
+            {
+                await Task.Delay(10);
+            }
+            await Dispatcher.UIThread.InvokeAsync(window.UpdateLayout, DispatcherPriority.SystemIdle);
+            Assert.NotSame(preview, editor.ViewModel);
+            Assert.Equal(offset, scroll.Offset);
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
     [AvaloniaFact]
     public void AddedSheetsAreNumberedAndNotifyTheHost()
     {

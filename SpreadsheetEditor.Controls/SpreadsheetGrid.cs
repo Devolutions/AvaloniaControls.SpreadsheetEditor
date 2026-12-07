@@ -219,7 +219,6 @@ public partial class SpreadsheetGrid : UserControl
     private const int ViewportColumnBuffer = 2;
     private bool viewportRenderPending;
     private int viewportRenderGeneration;
-    private (int FirstRow, int LastRow, int FirstColumn, int LastColumn)? renderedViewport;
 
     private SpreadsheetViewModel? sheet;
     private bool completingSheetPreview;
@@ -247,8 +246,8 @@ public partial class SpreadsheetGrid : UserControl
     private double[] rowOffsets = Array.Empty<double>();
     private bool[,]? covered;
     private (int RowSpan, int ColumnSpan)[,]? spans;
-    private readonly List<(CellViewModel Cell, PropertyChangedEventHandler Handler)> cellSubscriptions = new();
-    private readonly List<(CellViewModel Cell, Action Refresh)> calculatedCellRefreshes = new();
+    private readonly List<(CellViewModel Cell, Control Control, PropertyChangedEventHandler Handler)> cellSubscriptions = new();
+    private readonly List<(CellViewModel Cell, Control Control, Action Refresh)> calculatedCellRefreshes = new();
     private readonly Dictionary<Color, IBrush> gradientBarBrushes = new();
 
     public event Action<CellAddress>? CellActivated;
@@ -350,13 +349,16 @@ public partial class SpreadsheetGrid : UserControl
         this.InitializeHeaderResize();
         this.InitializeChartDragging();
         this.cellScroller.Content = this.cells;
+        this.cells.RenderTransform = this.scrollCompensation;
+        this.InstallViewportLayer(this.viewportLayer, visible: true);
+        this.TrackScrollbarDrags();
+        this.cellScroller.AddHandler(PointerWheelChangedEvent, this.TrackWheelInput, RoutingStrategies.Tunnel);
         Grid.SetRow(this.cellScroller, 1); Grid.SetColumn(this.cellScroller, 1);
 
         // Keep the frozen headers in sync with the cell area's scroll position.
         this.cellScroller.GetObservable(ScrollViewer.OffsetProperty).Subscribe(new AnonymousObserver<Vector>(offset =>
         {
-            this.columnHeaderScroller.Offset = this.columnHeaderScroller.Offset.WithX(offset.X);
-            this.rowHeaderScroller.Offset = this.rowHeaderScroller.Offset.WithY(offset.Y);
+            this.OnScrollOffsetChanged(offset);
         }));
 
         // Leaving the grid (for example, clicking a host's Save button) ends the edit session so
@@ -378,8 +380,7 @@ public partial class SpreadsheetGrid : UserControl
         // Dynamic "infinite" rows: grow near the bottom, trim trailing empty rows when scrolled up.
         this.cellScroller.ScrollChanged += (_, _) =>
         {
-            this.AdjustRowsForScroll();
-            this.AdjustColumnsForScroll();
+            this.ScheduleScrollExtentUpdate();
             this.ScheduleViewportRender();
         };
 
@@ -443,6 +444,12 @@ public partial class SpreadsheetGrid : UserControl
 
     protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
     {
+        this.InvalidateViewportPreparation();
+        this.scrollingThumb = null;
+        this.wheelBurst = false;
+        this.lastWheelInput = 0;
+        this.CancelViewportPrefetch();
+        this.waitingForViewportLayer = false;
         this.columnGrowthGeneration++;
         this.adjustingColumns = false;
         base.OnDetachedFromVisualTree(e);
@@ -584,11 +591,13 @@ public partial class SpreadsheetGrid : UserControl
     // keyboard focus on the grid for further navigation.
     private void MoveSelection(CellAddress target)
     {
+        SpreadsheetViewModel? targetSheet = this.sheet;
         this.ClearChartSelection();
         this.editorSuspended = true;
         this.CellActivated?.Invoke(target);
         Dispatcher.UIThread.Post(() =>
         {
+            if (!ReferenceEquals(targetSheet, this.sheet)) return;
             this.UpdateSelection();
             this.selection.BringIntoView();
             this.Focus();
@@ -792,6 +801,16 @@ public partial class SpreadsheetGrid : UserControl
             this.FinishHeaderResize(cancel: true, rebuild: false);
             this.FinishChartDrag(cancel: true);
             this.CancelChartRefresh();
+            if (!ReferenceEquals(this.sheet, value))
+            {
+                if (this.sheet is { } outgoing) outgoing.ScrollPosition = this.SheetScrollPosition;
+                this.scrollingThumb = null;
+                this.wheelBurst = false;
+                this.lastWheelInput = 0;
+                this.rangeDragging = false;
+                this.rangeAnchor = this.rangeFocus = value?.ActiveCell ?? default;
+                this.RestoreSheetScrollPosition(value?.ScrollPosition ?? default);
+            }
             if (this.completingSheetPreview && value is not null)
             {
                 this.RebindPreviewCharts(value);
@@ -885,6 +904,11 @@ public partial class SpreadsheetGrid : UserControl
     // Rebuilds the entire grid from the current sheet (call after structural changes / load).
     public void Rebuild()
     {
+        this.InvalidateViewportPreparation();
+        this.CancelViewportPrefetch();
+        this.waitingForViewportLayer = false;
+        this.completedViewportRows.Clear();
+        this.textMeasurements.Clear();
         this.renderedViewport = null;
 
         if (this.sheet is null || this.sheet.RowCount == 0 || this.sheet.ColumnCount == 0)
@@ -893,6 +917,10 @@ public partial class SpreadsheetGrid : UserControl
             this.columnHeaders.Children.Clear();
             this.rowHeaders.Children.Clear();
             this.cells.Children.Clear();
+            this.viewportLayers.Clear();
+            this.presentedViewportLayer = null;
+            this.viewportLayer = new ViewportLayer();
+            this.InstallViewportLayer(this.viewportLayer, visible: true);
             this.imageOverlay.Children.Clear();
             this.chartOverlay.Children.Clear();
             this.columnHeaders.Width = 0;
@@ -977,11 +1005,13 @@ public partial class SpreadsheetGrid : UserControl
         Canvas.SetTop(this.imageOverlay, 0);
         Canvas.SetLeft(this.chartOverlay, 0);
         Canvas.SetTop(this.chartOverlay, 0);
+        foreach (ViewportLayer layer in this.viewportLayers) this.SizeViewportLayer(layer);
     }
 
     private void ClearCellSubscriptions()
     {
-        foreach ((CellViewModel cell, PropertyChangedEventHandler handler) in this.cellSubscriptions)
+        this.ClearRecycledCells();
+        foreach ((CellViewModel cell, Control _, PropertyChangedEventHandler handler) in this.cellSubscriptions)
         {
             cell.PropertyChanged -= handler;
         }
@@ -1006,6 +1036,8 @@ public partial class SpreadsheetGrid : UserControl
 
     internal void RefreshCalculatedCells()
     {
+        this.completedViewportRows.Clear();
+        this.textMeasurements.Clear();
         // Keep the visible controls (and chart pointer capture) intact. Rebuilding a viewport here
         // used to create hundreds of controls in one dispatcher turn after the worker completed.
         int generation = this.viewportRenderGeneration;
@@ -1025,26 +1057,27 @@ public partial class SpreadsheetGrid : UserControl
 
     private void ScheduleViewportRender()
     {
-        if (this.viewportRenderPending)
+        if (this.viewportRenderPending || this.waitingForViewportLayer || this.preparingVisibleRows ||
+            (this.presentedViewportLayer is not null && this.viewportLayer != this.presentedViewportLayer))
         {
             return;
         }
 
         this.viewportRenderPending = true;
-        Dispatcher.UIThread.Post(() =>
+        this.QueueViewportSlice(() =>
         {
             this.viewportRenderPending = false;
             this.RenderViewport();
-        }, DispatcherPriority.Render);
+        });
     }
 
-    private (int FirstRow, int LastRow, int FirstColumn, int LastColumn) VisibleViewport()
+    private (int FirstRow, int LastRow, int FirstColumn, int LastColumn) VisibleViewport(Vector? position = null)
     {
         int rows = this.rowHeights.Length;
         int columns = this.columnWidths.Length;
         double height = this.cellScroller.Viewport.Height;
         double width = this.cellScroller.Viewport.Width;
-        Vector offset = this.cellScroller.Offset;
+        Vector offset = position ?? this.RequestedViewportOffset;
 
         int firstRow = this.RowAtY(Math.Max(0, offset.Y));
         int firstColumn = this.ColAtX(Math.Max(0, offset.X));
@@ -1068,7 +1101,10 @@ public partial class SpreadsheetGrid : UserControl
             return;
         }
 
-        (int FirstRow, int LastRow, int FirstColumn, int LastColumn) visible = this.VisibleViewport();
+        Vector requested = this.RequestedViewportOffset;
+        Vector targetOffset = force ? requested : this.LimitWheelViewportOffset(requested);
+        var visible = this.VisibleViewport(targetOffset);
+        this.CancelDraftViewport();
         if (!force && this.renderedViewport is { } current)
         {
             const int rowGuard = 2;
@@ -1079,17 +1115,56 @@ public partial class SpreadsheetGrid : UserControl
             bool columnsCovered = visible.FirstColumn >= current.FirstColumn && visible.LastColumn <= current.LastColumn &&
                                   (current.FirstColumn == 0 || visible.FirstColumn - current.FirstColumn > columnGuard) &&
                                   (current.LastColumn == this.columnWidths.Length - 1 || current.LastColumn - visible.LastColumn > columnGuard);
-            if (rowsCovered && columnsCovered)
+            bool rowsReady = true;
+            for (int row = visible.FirstRow; row <= visible.LastRow && rowsReady; row++)
+                rowsReady = this.rowHeights[row] == 0 || this.completedViewportRows.Contains(row);
+            if (rowsCovered && columnsCovered && rowsReady)
             {
+                this.PresentViewport(this.viewportLayer, targetOffset);
+                if (targetOffset != requested) this.ScheduleViewportRender();
                 return;
             }
         }
 
+        double movement = targetOffset.Y - this.lastViewportOffsetY;
+        this.lastViewportOffsetY = targetOffset.Y;
+        int before = movement > 0 ? ViewportRowBuffer / 2 : ViewportRowBuffer;
+        int after = movement < 0 ? ViewportRowBuffer / 2 : ViewportRowBuffer;
+        bool canSlice = !force && this.presentedViewportLayer is not null && !this.rangeDragging && !this.chartDragging && !this.resizing;
+        (int missing, int total) = canSlice ? this.CountVisibleCells(visible) : default;
+        bool sliced = missing > 32;
+        // Keep the live controls if most of the next view is already drawn. A fixed cell limit
+        // treated even short wheel steps as full jumps in a large window with many visible columns.
+        bool staged = sliced && missing > total / 3 && targetOffset == requested;
+        if (staged)
+        {
+            if (this.GetDraftViewport() is not { } draft)
+            {
+                this.waitingForViewportLayer = true;
+                return;
+            }
+            this.viewportLayer = draft;
+            this.InstallViewportLayer(this.viewportLayer, visible: false);
+        }
+        ViewportLayer layer = this.viewportLayer;
+        Canvas cellControls = layer.Cells;
+        Canvas rowControls = layer.Rows;
+        Canvas columnControls = layer.Columns;
         (int FirstRow, int LastRow, int FirstColumn, int LastColumn) viewport = (
-            Math.Max(0, visible.FirstRow - ViewportRowBuffer),
-            Math.Min(this.rowHeights.Length - 1, visible.LastRow + ViewportRowBuffer),
+            Math.Max(0, visible.FirstRow - before),
+            Math.Min(this.rowHeights.Length - 1, visible.LastRow + after),
             Math.Max(0, visible.FirstColumn - ViewportColumnBuffer),
             Math.Min(this.columnWidths.Length - 1, visible.LastColumn + ViewportColumnBuffer));
+        if (sliced && !staged)
+        {
+            // Keep the currently displayed cells and headers until the exposed rows are ready.
+            var displayed = this.VisibleViewport(layer.Offset);
+            viewport = (Math.Min(viewport.FirstRow, displayed.FirstRow), Math.Max(viewport.LastRow, displayed.LastRow),
+                Math.Min(viewport.FirstColumn, displayed.FirstColumn), Math.Max(viewport.LastColumn, displayed.LastColumn));
+        }
+        if (force || this.renderedViewport is not { } previous || previous.FirstColumn != viewport.FirstColumn || previous.LastColumn != viewport.LastColumn)
+            this.completedViewportRows.Clear();
+        else this.completedViewportRows.RemoveWhere(row => row < viewport.FirstRow || row > viewport.LastRow);
         this.renderedViewport = viewport;
 
         bool Keep(CellAddress address)
@@ -1101,26 +1176,17 @@ public partial class SpreadsheetGrid : UserControl
         }
         // Keep the overlapping viewport attached. Wheel/trackpad scrolling usually exposes only
         // one or two new rows/columns; rebuilding hundreds of unchanged controls caused long stalls.
-        foreach (Control header in this.columnHeaders.Children.Where(h => force || h.Tag is not int col || col < viewport.FirstColumn || col > viewport.LastColumn).ToArray()) this.columnHeaders.Children.Remove(header);
-        foreach (Control header in this.rowHeaders.Children.Where(h => force || h.Tag is not int row || row < viewport.FirstRow || row > viewport.LastRow).ToArray()) this.rowHeaders.Children.Remove(header);
+        foreach (Control header in columnControls.Children.Where(h => force || h.Tag is not int col || col < viewport.FirstColumn || col > viewport.LastColumn).ToArray()) columnControls.Children.Remove(header);
+        foreach (Control header in rowControls.Children.Where(h => force || h.Tag is not int row || row < viewport.FirstRow || row > viewport.LastRow).ToArray()) rowControls.Children.Remove(header);
         // Charts and the editor must stay attached during a viewport repaint: detaching a focused
         // chart can trigger bring-into-view/layout changes and invalidate an in-flight drag.
-        foreach (Control child in this.cells.Children.Where(child => child.ZIndex < 3 && (child.Tag is not CellAddress address || !Keep(address))).ToArray())
-        {
-            this.cells.Children.Remove(child);
-        }
-        HashSet<CellViewModel> retained = this.cells.Children.Where(child => child.ZIndex < 3 && child.Tag is CellAddress)
-            .Select(child => this.sheet.GetCell((CellAddress)child.Tag!)!).ToHashSet();
-        foreach (var subscription in this.cellSubscriptions.Where(item => !retained.Contains(item.Cell)).ToArray())
-        {
-            subscription.Cell.PropertyChanged -= subscription.Handler;
-            this.cellSubscriptions.Remove(subscription);
-        }
-        this.calculatedCellRefreshes.RemoveAll(item => !retained.Contains(item.Cell));
+        this.ReleaseViewportControls(layer, cellControls.Children.Where(child => !this.parkedCells.Contains(child) &&
+            (child.Tag is not CellAddress address || !Keep(address)) &&
+            (force || !this.simpleCells.TryGetValue(child, out SimpleCellPresenter? captured) || !captured.HasPointerCapture)).ToArray());
         int generation = ++this.viewportRenderGeneration;
 
-        HashSet<int> retainedColumns = this.columnHeaders.Children.Select(c => (int)c.Tag!).ToHashSet();
-        HashSet<int> retainedRows = this.rowHeaders.Children.Select(c => (int)c.Tag!).ToHashSet();
+        HashSet<int> retainedColumns = columnControls.Children.Select(c => (int)c.Tag!).ToHashSet();
+        HashSet<int> retainedRows = rowControls.Children.Select(c => (int)c.Tag!).ToHashSet();
 
         for (int column = viewport.FirstColumn; column <= viewport.LastColumn; column++)
         {
@@ -1137,8 +1203,8 @@ public partial class SpreadsheetGrid : UserControl
                 }
             };
             this.PlaceColumnHeader(header, column);
-            this.columnHeaders.Children.Add(header);
-            this.columnHeaders.Children.Add(this.ColumnResizeHandle(column));
+            columnControls.Children.Add(header);
+            columnControls.Children.Add(this.ColumnResizeHandle(column));
         }
         // Persistent layers use explicit Z-order so visible cells can be created in short batches
         // without ever covering images, charts, selection, or the editor.
@@ -1155,9 +1221,8 @@ public partial class SpreadsheetGrid : UserControl
         if (!this.cells.Children.Contains(this.fillHandle)) this.cells.Children.Add(this.fillHandle);
         this.UpdateSelection();
 
-        HashSet<(int Row, int Column)> renderedCells = this.cells.Children.Where(child => child.ZIndex < 3 && child.Tag is CellAddress)
+        HashSet<(int Row, int Column)> renderedCells = cellControls.Children.Where(child => child.Tag is CellAddress)
             .Select(child => (((CellAddress)child.Tag!).Row, ((CellAddress)child.Tag!).Column)).ToHashSet();
-        bool renderedCrossingMerges = false;
         void RenderCrossingMerges()
         {
             if (this.sheet is null || this.spans is null)
@@ -1182,125 +1247,171 @@ public partial class SpreadsheetGrid : UserControl
                 }
 
                 (int rowSpan, int columnSpan) = this.spans[merge.Row, merge.Column];
-                this.cells.Children.Add(this.BuildCell(
+                this.AttachCell(this.BuildCell(
                     this.sheet.Rows[merge.Row].Cells[merge.Column], merge.Row, merge.Column, rowSpan, columnSpan));
                 renderedCells.Add((merge.Row, merge.Column));
             }
         }
-        int nextRow = viewport.FirstRow;
-        Action? renderBatch = null;
-        renderBatch = () =>
+        void RenderRow(int row)
         {
-            if (generation != this.viewportRenderGeneration || this.sheet is null ||
-                this.covered is null || this.spans is null)
+            if (this.sheet.Rows[row].IsHidden || layer.CompletedRows.Contains(row)) return;
+            if (!retainedRows.Contains(row))
             {
-                return;
+                Border header = this.HeaderCell((row + 1).ToString());
+                int selectedRow = row;
+                header.ContextFlyout = LazyMenu(() => this.BuildRowMenu(selectedRow));
+                header.PointerPressed += (_, e) =>
+                {
+                    if (e.GetCurrentPoint(header).Properties.IsRightButtonPressed)
+                    {
+                        this.SelectRow(selectedRow);
+                    }
+                };
+                this.PlaceRowHeader(header, row);
+                this.AddRowOutlineButton(header, row);
+                rowControls.Children.Add(header);
+                rowControls.Children.Add(this.RowResizeHandle(row));
             }
 
-            // Paint every *visible* row in this dispatcher turn. Only the off-screen buffer is
-            // incremental; yielding while the visible area is still empty causes a noticeable
-            // top-to-bottom refill on opening a sheet or rebuilding after an edit.
-            bool paintingVisible = nextRow <= visible.LastRow;
-            int batchLastRow = paintingVisible ? visible.LastRow : viewport.LastRow;
-            int rowBudget = paintingVisible ? int.MaxValue : 4;
-            int visibleRows = 0;
-            for (; nextRow <= batchLastRow && visibleRows < rowBudget; nextRow++)
+            Dictionary<int, (int Left, int Right)> spillMap = new();
+            HashSet<int> noRightBorder = new();
+            int lastCellColumn = Math.Min(viewport.LastColumn, this.sheet.Rows[row].Cells.Count - 1);
+            for (int column = viewport.FirstColumn; column <= lastCellColumn; column++)
             {
-                int row = nextRow;
-                if (this.sheet.Rows[row].IsHidden)
+                if (this.columnWidths[column] == 0) continue;
+                if (this.covered[row, column] || this.spans[row, column].ColumnSpan != 1)
                 {
                     continue;
                 }
-                visibleRows++;
-                if (!retainedRows.Contains(row))
+
+                (int spillLeft, int spillRight) = this.ComputeSpill(row, column, this.sheet.Rows[row].Cells[column]);
+                if (spillLeft + spillRight == 0)
                 {
-                    Border header = this.HeaderCell((row + 1).ToString());
-                    int selectedRow = row;
-                    header.ContextFlyout = LazyMenu(() => this.BuildRowMenu(selectedRow));
-                    header.PointerPressed += (_, e) =>
-                    {
-                        if (e.GetCurrentPoint(header).Properties.IsRightButtonPressed)
-                        {
-                            this.SelectRow(selectedRow);
-                        }
-                    };
-                    this.PlaceRowHeader(header, row);
-                    this.AddRowOutlineButton(header, row);
-                    this.rowHeaders.Children.Add(header);
-                    this.rowHeaders.Children.Add(this.RowResizeHandle(row));
+                    continue;
                 }
 
-                Dictionary<int, (int Left, int Right)> spillMap = new();
-                HashSet<int> noRightBorder = new();
-                int lastCellColumn = Math.Min(viewport.LastColumn, this.sheet.Rows[row].Cells.Count - 1);
-                for (int column = viewport.FirstColumn; column <= lastCellColumn; column++)
+                spillMap[column] = (spillLeft, spillRight);
+                for (int hiddenBorder = column - spillLeft; hiddenBorder < column + spillRight; hiddenBorder++)
                 {
-                    if (this.columnWidths[column] == 0) continue;
-                    if (this.covered[row, column] || this.spans[row, column].ColumnSpan != 1)
-                    {
-                        continue;
-                    }
-
-                    (int spillLeft, int spillRight) = this.ComputeSpill(row, column, this.sheet.Rows[row].Cells[column]);
-                    if (spillLeft + spillRight == 0)
-                    {
-                        continue;
-                    }
-
-                    spillMap[column] = (spillLeft, spillRight);
-                    for (int hiddenBorder = column - spillLeft; hiddenBorder < column + spillRight; hiddenBorder++)
-                    {
-                        noRightBorder.Add(hiddenBorder);
-                    }
-                }
-                if (noRightBorder.Count > 0)
-                    foreach (Border retainedBorder in this.cells.Children.OfType<Border>().Where(b => b.Tag is CellAddress address && address.Row == row))
-                        retainedBorder.BorderThickness = new Thickness(0, 0, noRightBorder.Contains(((CellAddress)retainedBorder.Tag!).Column) ? 0 : 1, 1);
-
-                for (int column = viewport.FirstColumn; column <= lastCellColumn; column++)
-                {
-                    if (this.columnWidths[column] == 0) continue;
-                    if (this.covered[row, column] || renderedCells.Contains((row, column)))
-                    {
-                        continue;
-                    }
-
-                    (int rowSpan, int columnSpan) = this.spans[row, column];
-                    CellViewModel cell = this.sheet.Rows[row].Cells[column];
-                    bool spilling = spillMap.ContainsKey(column);
-                    this.cells.Children.Add(this.BuildCell(
-                        cell, row, column, rowSpan, columnSpan, spilling,
-                        omitRightBorder: noRightBorder.Contains(column)));
-                    renderedCells.Add((row, column));
-
-                    if (spilling)
-                    {
-                        (int spillLeft, int spillRight) = spillMap[column];
-                        Control overlay = this.BuildSpillText(cell, row, column - spillLeft, spillLeft + 1 + spillRight);
-                        overlay.ZIndex = 2;
-                        overlay.Tag = new CellAddress(row, column);
-                        this.cells.Children.Add(overlay);
-                    }
+                    noRightBorder.Add(hiddenBorder);
                 }
             }
+            if (noRightBorder.Count > 0)
+                foreach (Border retainedBorder in cellControls.Children.OfType<Border>().Where(b => b.Tag is CellAddress address && address.Row == row))
+                    retainedBorder.BorderThickness = new Thickness(0, 0, noRightBorder.Contains(((CellAddress)retainedBorder.Tag!).Column) ? 0 : 1, 1);
 
-            if (!renderedCrossingMerges && nextRow > visible.LastRow)
+            for (int column = viewport.FirstColumn; column <= lastCellColumn; column++)
             {
-                renderedCrossingMerges = true;
-                RenderCrossingMerges();
+                if (this.columnWidths[column] == 0) continue;
+                if (this.covered[row, column] || renderedCells.Contains((row, column)))
+                {
+                    continue;
+                }
+
+                (int rowSpan, int columnSpan) = this.spans[row, column];
+                CellViewModel cell = this.sheet.Rows[row].Cells[column];
+                bool spilling = spillMap.ContainsKey(column);
+                this.AttachCell(this.BuildCell(
+                    cell, row, column, rowSpan, columnSpan, spilling,
+                    omitRightBorder: noRightBorder.Contains(column)));
+                renderedCells.Add((row, column));
+
+                if (spilling)
+                {
+                    (int spillLeft, int spillRight) = spillMap[column];
+                    Control overlay = this.BuildSpillText(cell, row, column - spillLeft, spillLeft + 1 + spillRight);
+                    overlay.ZIndex = 2;
+                    overlay.Tag = new CellAddress(row, column);
+                    cellControls.Children.Add(overlay);
+                }
             }
+            layer.CompletedRows.Add(row);
+        }
 
-            if (nextRow <= viewport.LastRow)
+        List<int> bufferRows = new();
+        int firstBufferRow = Math.Max(viewport.FirstRow, visible.FirstRow - before);
+        int lastBufferRow = Math.Min(viewport.LastRow, visible.LastRow + after);
+        if (movement >= 0)
+        {
+            for (int row = visible.LastRow + 1; row <= lastBufferRow; row++) bufferRows.Add(row);
+            for (int row = visible.FirstRow - 1; row >= firstBufferRow; row--) bufferRows.Add(row);
+        }
+        else
+        {
+            for (int row = visible.FirstRow - 1; row >= firstBufferRow; row--) bufferRows.Add(row);
+            for (int row = visible.LastRow + 1; row <= lastBufferRow; row++) bufferRows.Add(row);
+        }
+        int nextRow = 0;
+        void FillBuffer()
+        {
+            if (generation != this.viewportRenderGeneration || this.sheet is null || this.covered is null || this.spans is null) return;
+            if (this.DeferViewportPrefetch(FillBuffer)) return;
+            Stopwatch budget = Stopwatch.StartNew();
+            int addedRows = 0;
+            while (nextRow < bufferRows.Count)
             {
-                // A short timer guarantees the dispatcher can process input and paint between slices;
-                // reposting immediately at the same priority can be drained in one long render pass.
-                DispatcherTimer.RunOnce(renderBatch!, TimeSpan.FromMilliseconds(1), DispatcherPriority.Render);
+                int row = bufferRows[nextRow++];
+                bool missing = !this.sheet.Rows[row].IsHidden && !layer.CompletedRows.Contains(row);
+                RenderRow(row);
+                if (missing) addedRows++;
+                // Layout runs after controls are attached, so construction time alone underestimates a batch.
+                if (addedRows >= 2 || budget.Elapsed.TotalMilliseconds >= 2) break;
+            }
+            if (nextRow < bufferRows.Count)
+                DispatcherTimer.RunOnce(FillBuffer, TimeSpan.FromMilliseconds(1), DispatcherPriority.Background);
+        }
+        void CompleteVisible()
+        {
+            if (generation != this.viewportRenderGeneration || this.viewportLayer != layer) return;
+            this.preparingVisibleRows = false;
+            Vector requestedOffset = this.RequestedViewportOffset;
+            var requestedViewport = this.VisibleViewport();
+            bool ready = this.VisibleCellsReady(layer, requestedViewport);
+            if (staged && !ready && this.presentedViewportLayer is { } displayed && this.VisibleCellsReady(displayed, requestedViewport))
+            {
+                this.CancelDraftViewport();
+                this.ScheduleViewportRender();
                 return;
             }
-
-        };
-
-        renderBatch();
+            // Publish a complete view even if the pointer has moved since this view started.
+            // Pick up the newest position next without showing the partially populated canvas.
+            this.PresentViewport(layer, ready ? requestedOffset : targetOffset);
+            if (!ready) this.ScheduleViewportRender();
+            else if (bufferRows.Count > 0) Dispatcher.UIThread.Post(FillBuffer, DispatcherPriority.Background);
+        }
+        if (sliced)
+        {
+            this.preparingVisibleRows = true;
+            int rowBudget = !staged && this.WheelBurstInProgress ? 6 : 2;
+            int nextVisible = visible.FirstRow;
+            void FillVisible()
+            {
+                if (generation != this.viewportRenderGeneration || this.viewportLayer != layer) return;
+                Stopwatch budget = Stopwatch.StartNew();
+                int rows = 0;
+                while (nextVisible <= visible.LastRow)
+                {
+                    int row = nextVisible++;
+                    if (this.rowHeights[row] == 0 || layer.CompletedRows.Contains(row)) continue;
+                    RenderRow(row);
+                    if (++rows >= rowBudget || budget.Elapsed.TotalMilliseconds >= 2) break;
+                }
+                if (nextVisible <= visible.LastRow) this.QueueViewportSlice(FillVisible);
+                else
+                {
+                    RenderCrossingMerges();
+                    Dispatcher.UIThread.Post(CompleteVisible, DispatcherPriority.Loaded);
+                }
+            }
+            this.QueueViewportSlice(FillVisible);
+        }
+        else
+        {
+            for (int row = visible.FirstRow; row <= visible.LastRow; row++) RenderRow(row);
+            RenderCrossingMerges();
+            if (force) CompleteVisible();
+            else Dispatcher.UIThread.Post(CompleteVisible, DispatcherPriority.Loaded);
+        }
     }
 
     // Places each embedded picture on the overlay canvas, positioned from the running sum of our
@@ -1415,8 +1526,7 @@ public partial class SpreadsheetGrid : UserControl
         this.adjustingRows = true;
         try
         {
-            this.sheet.SetRowCount(target);
-            this.Rebuild();
+            this.AppendRowsForScroll(target);
         }
         finally
         {
@@ -2075,6 +2185,7 @@ public partial class SpreadsheetGrid : UserControl
             this.columnOffsets[c + 1] = this.columnOffsets[c] + this.columnWidths[c];
         }
         this.UpdateCanvasExtents();
+        if (this.preparingVisibleRows) this.InvalidateViewportPreparation();
         this.renderedViewport = null;
         this.ScheduleViewportRender();
         if (this.sheet is not null && column < this.sheet.ColumnCount)
@@ -2097,6 +2208,7 @@ public partial class SpreadsheetGrid : UserControl
             this.rowOffsets[r + 1] = this.rowOffsets[r] + this.rowHeights[r];
         }
         this.UpdateCanvasExtents();
+        if (this.preparingVisibleRows) this.InvalidateViewportPreparation();
         this.renderedViewport = null;
         this.ScheduleViewportRender();
         if (this.sheet is not null && row < this.sheet.RowCount)
@@ -2174,7 +2286,7 @@ public partial class SpreadsheetGrid : UserControl
                 width -= 23 * this.zoom;
             }
 
-            FontFamily family = string.IsNullOrWhiteSpace(cell.FontFamily) ? FontFamily.Default : new FontFamily(cell.FontFamily);
+            FontFamily family = this.CellFontFamily(cell.FontFamily);
             Typeface typeface = new(family, cell.Italic ? FontStyle.Italic : FontStyle.Normal,
                 cell.Bold ? FontWeight.Bold : FontWeight.Normal);
             FormattedText formatted = new(cell.DisplayText, CultureInfo.CurrentCulture,
@@ -2191,20 +2303,30 @@ public partial class SpreadsheetGrid : UserControl
     // so bold/italic runs are measured with the right typeface.
     private double MeasureTextWidth(CellViewModel cell)
     {
-        FontFamily family = string.IsNullOrWhiteSpace(cell.FontFamily) ? FontFamily.Default : new FontFamily(cell.FontFamily);
+        string display = cell.DisplayText;
+        IReadOnlyList<CellRun>? runs = cell.IsFormula ? null : cell.Runs;
         double size = cell.FontSize * this.zoom;
+        if (this.textMeasurements.TryGetValue(cell, out TextMeasurement cached) && cached.Text == display &&
+            cached.Family == cell.FontFamily && cached.Size == size && cached.Bold == cell.Bold && cached.Italic == cell.Italic &&
+            ReferenceEquals(cached.Runs, runs)) return cached.Width;
+        FontFamily family = this.CellFontFamily(cell.FontFamily);
         double width = 0;
-        foreach (CellRun run in cell.EffectiveRuns)
+        if (runs is null)
         {
-            if (string.IsNullOrEmpty(run.Text))
-            {
-                continue;
-            }
-            Typeface typeface = new(family, run.Italic ? FontStyle.Italic : FontStyle.Normal, run.Bold ? FontWeight.Bold : FontWeight.Normal);
-            FormattedText formatted = new(run.Text, CultureInfo.CurrentCulture, FlowDirection.LeftToRight, typeface, size, null);
-            width += formatted.Width;
+            Typeface typeface = new(family, cell.FontStyle, cell.FontWeight);
+            width = new FormattedText(display, CultureInfo.CurrentCulture, FlowDirection.LeftToRight, typeface, size, null).Width;
         }
-
+        else
+        {
+            foreach (CellRun run in runs)
+            {
+                if (string.IsNullOrEmpty(run.Text)) continue;
+                Typeface typeface = new(family, run.Italic ? FontStyle.Italic : FontStyle.Normal, run.Bold ? FontWeight.Bold : FontWeight.Normal);
+                width += new FormattedText(run.Text, CultureInfo.CurrentCulture, FlowDirection.LeftToRight, typeface, size, null).Width;
+            }
+        }
+        if (this.textMeasurements.Count >= TextMeasurementLimit) this.textMeasurements.Clear();
+        this.textMeasurements[cell] = new TextMeasurement(display, cell.FontFamily, size, cell.Bold, cell.Italic, runs, width);
         return width;
     }
 
@@ -2273,16 +2395,17 @@ public partial class SpreadsheetGrid : UserControl
         };
         if (!string.IsNullOrWhiteSpace(cell.FontFamily))
         {
-            text.FontFamily = new FontFamily(cell.FontFamily);
+            text.FontFamily = this.CellFontFamily(cell.FontFamily);
         }
         RenderInlines(text, cell, this.FindCellValueRule(row, startColumn, cell));
-        this.calculatedCellRefreshes.Add((cell, () => RenderInlines(text, cell, this.FindCellValueRule(row, startColumn, cell))));
+        this.calculatedCellRefreshes.Add((cell, text, () => RenderInlines(text, cell, this.FindCellValueRule(row, startColumn, cell))));
         this.PlaceSheetControl(text, row, startColumn, 1, span);
         return text;
     }
 
     private Control BuildCell(CellViewModel cell, int row, int column, int rowSpan, int columnSpan, bool spilling = false, bool omitRightBorder = false)
     {
+        if (this.ReuseCell(cell, row, column, rowSpan, columnSpan, spilling, omitRightBorder) is { } reused) return reused;
         TextBlock text = new()
         {
             VerticalAlignment = cell.Appearance?.VerticalAlignment ?? VerticalAlignment.Center,
@@ -2301,7 +2424,7 @@ public partial class SpreadsheetGrid : UserControl
         };
         if (!string.IsNullOrWhiteSpace(cell.FontFamily))
         {
-            text.FontFamily = new FontFamily(cell.FontFamily);
+            text.FontFamily = this.CellFontFamily(cell.FontFamily);
         }
         if (cell.Appearance is { } appearance)
         {
@@ -2490,65 +2613,12 @@ public partial class SpreadsheetGrid : UserControl
         UpdateAnnotation();
         this.PlaceSheetControl(border, row, column, rowSpan, columnSpan);
 
-        CellAddress address = new(row, column);
-        border.PointerPressed += (_, e) =>
-        {
-            if (filterButton is not null && IsWithin(e.Source as Visual, filterButton))
-            {
-                return;
-            }
-            // Right-click: select the cell first (unless it's already inside the selection), then let
-            // the context flyout open over the right range.
-            if (e.GetCurrentPoint(border).Properties.IsRightButtonPressed)
-            {
-                if (!this.InSelection(address))
-                {
-                    this.SelectOnly(address);
-                }
-                return;
-            }
-            if (e.KeyModifiers.HasFlag(KeyModifiers.Control) && !string.IsNullOrWhiteSpace(cell.Hyperlink))
-            {
-                this.OpenHyperlink(cell.Hyperlink);
-                return;
-            }
-            if (e.ClickCount >= 2)
-            {
-                this.BeginEdit(address); // double-click edits
-                return;
-            }
-            if (e.KeyModifiers.HasFlag(KeyModifiers.Shift))
-            {
-                this.ExtendSelectionTo(address); // shift+click extends from the anchor
-                return;
-            }
-            // Single click selects this cell and starts a drag-select from it.
-            this.SelectOnly(address);
-            this.rangeDragging = true;
-            e.Pointer.Capture(border);
-        };
-        border.PointerMoved += (_, e) =>
-        {
-            if (!this.rangeDragging || !ReferenceEquals(e.Pointer.Captured, border))
-            {
-                return;
-            }
-            Point p = e.GetPosition(this.cells);
-            this.ExtendSelectionTo(new CellAddress(this.RowAtY(p.Y), this.ColAtX(p.X)));
-        };
-        border.PointerReleased += (_, e) =>
-        {
-            if (!ReferenceEquals(e.Pointer.Captured, border))
-            {
-                return;
-            }
-            e.Pointer.Capture(null);
-            this.rangeDragging = false;
-        };
+        CellPointerHandlers pointer = new(this, border, filterButton);
+        pointer.Bind(cell, new CellAddress(row, column));
 
         // Re-render live as the active cell is edited via the formula bar / toolbar. A font-size
         // change can alter the row height, so that triggers a full rebuild instead.
-        this.calculatedCellRefreshes.Add((cell, () =>
+        this.calculatedCellRefreshes.Add((cell, border, () =>
         {
             border.Background = this.FindCellValueRule(row, column, cell)?.Background is { } conditionalBackground ? new SolidColorBrush(conditionalBackground) : cell.Background ?? Brushes.Transparent;
             if (spilling || dataBar is { ShowValue: false }) text.Inlines?.Clear();
@@ -2557,6 +2627,8 @@ public partial class SpreadsheetGrid : UserControl
         }));
         PropertyChangedEventHandler handler = (_, e) =>
         {
+            if (border.Parent is null || !ReferenceEquals(this.sheet?.GetCell(new CellAddress(row, column)), cell)) return;
+            this.completedViewportRows.Remove(row);
             switch (e.PropertyName)
             {
                 case nameof(CellViewModel.EffectiveRuns) or nameof(CellViewModel.Text):
@@ -2633,7 +2705,7 @@ public partial class SpreadsheetGrid : UserControl
             }
         };
         cell.PropertyChanged += handler;
-        this.cellSubscriptions.Add((cell, handler));
+        this.cellSubscriptions.Add((cell, border, handler));
         return border;
     }
 

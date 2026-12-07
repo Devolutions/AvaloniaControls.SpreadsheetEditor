@@ -9,6 +9,7 @@ using System.Linq;
 using System.Text;
 using System.Text.RegularExpressions;
 
+using Avalonia;
 using Avalonia.Collections;
 using Avalonia.Media;
 
@@ -35,6 +36,9 @@ public partial class SpreadsheetViewModel : ObservableObject
 
     [ObservableProperty]
     private CellAddress activeCell;
+
+    // View state in unscaled pixels. It travels with the worksheet for this editor session.
+    internal Vector ScrollPosition { get; set; }
 
     public int RowCount => this.Rows.Count;
 

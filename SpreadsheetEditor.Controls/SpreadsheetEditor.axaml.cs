@@ -254,18 +254,16 @@ public partial class SpreadsheetEditor : UserControl
         this.SymbolButton.Flyout = this.BuildSymbolFlyout();
 
         this.SetActiveCell(new CellAddress(0, 0));
-        this.RebuildTabs();
+        this.UpdateSheetTabs();
         this.HookSheet();
         this.ApplyReadOnly();
 
         // Recolor the sheet tabs when the light/dark theme changes at runtime.
-        this.ActualThemeVariantChanged += (_, _) => this.RebuildTabs();
+        this.ActualThemeVariantChanged += (_, _) => this.UpdateSheetTabs();
 
         // Start with A1 selected (selection mode), not the auto-focused formula bar or an open editor.
         this.Loaded += (_, _) =>
         {
-            this.RebuildTabs(); // theme is resolved by now — recolor tabs for the actual variant
-
             if (this.initialFocusDone)
             {
                 return;
@@ -333,7 +331,7 @@ public partial class SpreadsheetEditor : UserControl
         if (change.Property == IsReadOnlyProperty)
         {
             this.ApplyReadOnly();
-            this.RebuildTabs();
+            this.UpdateSheetTabs();
         }
         else if (change.Property == MatchWorksheetThemeToUIProperty && this.Grid is not null)
         {
@@ -384,7 +382,7 @@ public partial class SpreadsheetEditor : UserControl
         this.DataContext = this.vm;
         this.Grid.Sheet = this.vm;
         this.SetActiveCell(new CellAddress(0, 0));
-        this.RebuildTabs();
+        this.UpdateSheetTabs();
         this.HookSheet();
         this.ApplyReadOnly(raiseEvent: false);
     }
@@ -661,7 +659,7 @@ public partial class SpreadsheetEditor : UserControl
         }
 
         this.ActivateSheet(Math.Max(0, this.sheets.FindIndex(sheet => sheet.Visibility == "visible")));
-        this.RebuildTabs();
+        this.UpdateSheetTabs();
     }
 
     private static SpreadsheetViewModel PrepareSheet(string name, SheetData data)
@@ -728,7 +726,7 @@ public partial class SpreadsheetEditor : UserControl
         this.previewedSheetIndexes.Add(firstSheetIndex);
 
         this.ActivateSheet(firstSheetIndex);
-        this.RebuildTabs();
+        this.UpdateSheetTabs();
     }
 
     private void StartStagedSheetLoad(
@@ -747,7 +745,7 @@ public partial class SpreadsheetEditor : UserControl
 
         this.failedSheetLoadIndexes.Remove(sheetIndex);
         (int previewRows, int previewColumns) = this.Grid.SuggestedPreviewSize();
-        this.RebuildTabs();
+        this.UpdateSheetTabs();
         _ = this.LoadStagedSheetAsync(
             sheet,
             sheetIndex,
@@ -863,7 +861,7 @@ public partial class SpreadsheetEditor : UserControl
                     if (generation == this.workbookLoadGeneration)
                     {
                         this.activeSheetLoadIndexes.Remove(sheetIndex);
-                        this.RebuildTabs();
+                        this.UpdateSheetTabs();
                     }
                 },
                 DispatcherPriority.Background);
@@ -894,13 +892,15 @@ public partial class SpreadsheetEditor : UserControl
 
         this.CancelWorkbookCalculation(clearPending: false);
         replacement.Name = target.Name;
-        replacement.TabColor ??= target.TabColor;
+        replacement.TabColor = target.TabColor ?? replacement.TabColor;
         this.ConfigureWorkbookFormulaResolution(replacement);
         replacement.Visibility = target.Visibility;
         bool active = ReferenceEquals(target, this.vm);
+        replacement.ScrollPosition = active ? this.Grid.SheetScrollPosition : target.ScrollPosition;
         bool activatePreview = !completed && this.pendingSheetActivationIndex == sheetIndex;
         CellAddress activeCell = target.ActiveCell;
         this.sheets[index] = replacement;
+        this.RebindSheetTab(target, replacement);
         this.stagedSheetIndexes.Remove(target);
         this.stagedSheetIndexes[replacement] = sheetIndex;
         this.sheetDependencies.Remove(target);
@@ -954,7 +954,7 @@ public partial class SpreadsheetEditor : UserControl
             this.CompletePendingWorksheetLink(completed);
         }
 
-        this.RebuildTabs();
+        this.UpdateSheetTabs();
         if (completed)
         {
             this.TryRunPendingUserRecalculations();
@@ -1317,7 +1317,7 @@ public partial class SpreadsheetEditor : UserControl
             cell.Text = placeholderText;
         }
         this.ApplyReadOnly(raiseEvent: false);
-        this.RebuildTabs();
+        this.UpdateSheetTabs();
     }
 
     private void CancelWorkbookLoad()
@@ -1369,7 +1369,7 @@ public partial class SpreadsheetEditor : UserControl
             this.failedSheetLoadIndexes.Add(sheetIndex);
         }
         this.ApplyReadOnly(raiseEvent: false);
-        this.RebuildTabs();
+        this.UpdateSheetTabs();
     }
 
     // ----- Find and replace -----
@@ -1565,8 +1565,9 @@ public partial class SpreadsheetEditor : UserControl
         sheetVm.Initialize(this.InitialRowCount, this.InitialColumnCount);
         this.ConfigureWorkbookFormulaResolution(sheetVm);
         this.sheets.Add(sheetVm);
+        this.pendingSheetActivationIndex = null;
         this.ActivateSheet(this.sheets.Count - 1);
-        this.RebuildTabs();
+        this.UpdateSheetTabs();
         this.ContentChanged?.Invoke(this, EventArgs.Empty);
     }
 
@@ -2390,7 +2391,7 @@ public partial class SpreadsheetEditor : UserControl
         this.vm = this.sheets[index];
         this.DataContext = this.vm;
         this.Grid.Sheet = this.vm;            // rebinds + rebuilds the grid for this sheet
-        this.SetActiveCell(new CellAddress(0, 0));
+        this.SetActiveCell(this.vm.ActiveCell);
         this.HookSheet();
         this.ApplyReadOnly(raiseEvent: false);
     }
@@ -2407,16 +2408,21 @@ public partial class SpreadsheetEditor : UserControl
             // ready. The tab is highlighted immediately, then ReplaceStagedSheet performs one atomic
             // grid swap instead of briefly drawing the placeholder first.
             this.pendingSheetActivationIndex = stagedIndex;
-            this.RebuildTabs();
+            this.UpdateSheetTabs();
             this.StartStagedSheetLoad(sheet, this.workbookLoadGeneration, previewCancellation.Token);
             return Task.CompletedTask;
         }
 
+        bool pendingSelection = this.pendingSheetActivationIndex is not null;
         this.pendingSheetActivationIndex = null;
         if (!ReferenceEquals(sheet, this.vm))
         {
             this.ActivateSheet(this.sheets.IndexOf(sheet));
-            this.RebuildTabs();
+            pendingSelection = true;
+        }
+        if (pendingSelection)
+        {
+            this.UpdateSheetTabs();
         }
 
         if (loading && this.workbookLoadCancellation is { } loadCancellation)
@@ -2483,7 +2489,7 @@ public partial class SpreadsheetEditor : UserControl
         {
             this.workbookChangedCells[sheet.Name] = changed;
         }
-        this.RebuildTabs();
+        this.UpdateSheetTabs();
         this.StartPendingWorkbookCalculation();
         this.ContentChanged?.Invoke(this, EventArgs.Empty);
     }
@@ -2532,7 +2538,7 @@ public partial class SpreadsheetEditor : UserControl
             this.ActivateSheet(next >= 0 ? next : this.sheets.FindIndex(candidate => candidate.Visibility == "visible"));
         }
 
-        this.RebuildTabs();
+        this.UpdateSheetTabs();
         this.StartPendingWorkbookCalculation();
         this.ContentChanged?.Invoke(this, EventArgs.Empty);
     }
@@ -2571,132 +2577,6 @@ public partial class SpreadsheetEditor : UserControl
                 return candidate;
             }
         }
-    }
-
-    // Rebuilds the bottom tab strip from the sheet list (active tab highlighted).
-    private void RebuildTabs()
-    {
-        this.SheetTabs.Children.Clear();
-        foreach (SpreadsheetViewModel sheet in this.sheets)
-        {
-            if (sheet.Visibility == "visible") this.SheetTabs.Children.Add(this.BuildTab(sheet));
-        }
-        this.ScheduleSheetTabLayout();
-    }
-
-    private Control BuildTab(SpreadsheetViewModel sheet)
-    {
-        bool pending = this.loadingSheets.Contains(sheet);
-        bool staged = this.stagedSheetIndexes.TryGetValue(sheet, out int sheetIndex);
-        bool active = ReferenceEquals(sheet, this.vm) ||
-            (staged && this.pendingSheetActivationIndex == sheetIndex);
-        bool loading = staged && this.activeSheetLoadIndexes.Contains(sheetIndex);
-        bool failed = staged && this.failedSheetLoadIndexes.Contains(sheetIndex);
-        bool dark = this.ActualThemeVariant == ThemeVariant.Dark;
-        TextBlock text = new()
-        {
-            Text = loading ? $"{sheet.Name} …" : sheet.Name,
-            Opacity = 1,
-            VerticalAlignment = VerticalAlignment.Center,
-            FontWeight = active ? FontWeight.SemiBold : FontWeight.Normal,
-        };
-        Color? tabColor = sheet.TabColor;
-        if (active)
-        {
-            // Do not rely on a host's Button foreground theme here: the active tab uses an explicit
-            // surface and must keep its label readable in both light and dark mode.
-            text.Foreground = dark ? Brushes.White : Brushes.Black;
-        }
-        else if (tabColor is { } color)
-        {
-            // Excel fills inactive colored tabs and switches the label for sufficient contrast.
-            double luminance = 0.2126 * color.R + 0.7152 * color.G + 0.0722 * color.B;
-            text.Foreground = luminance < 145 ? Brushes.White : Brushes.Black;
-        }
-
-        // Active tab reads as the "front" sheet: an elevated surface with its imported tab color as
-        // the accent edge (or the editor's blue accent when the workbook has no tab color).
-        IBrush activeBackground = dark ? new SolidColorBrush(Color.FromRgb(0x3C, 0x3C, 0x3C)) : Brushes.White;
-        IBrush accent = tabColor is { } tc
-            ? new SolidColorBrush(tc)
-            : new SolidColorBrush(Color.FromRgb(0x1A, 0x73, 0xE8));
-        Button tab = new()
-        {
-            Tag = sheet.Name,
-            Content = text,
-            Focusable = false,
-            Padding = new Thickness(10, 3),
-            HorizontalContentAlignment = HorizontalAlignment.Center,
-            VerticalContentAlignment = VerticalAlignment.Center,
-            Background = active
-                ? activeBackground
-                : tabColor is { } inactiveColor ? new SolidColorBrush(inactiveColor) : Brushes.Transparent,
-            BorderThickness = new Thickness(1, active ? 2 : 1, 1, 0),
-            BorderBrush = active ? accent : Brushes.Transparent,
-        };
-        if (failed)
-        {
-            ToolTip.SetTip(tab, Get(S.WorksheetLoadFailedTip));
-        }
-        else if (loading)
-        {
-            ToolTip.SetTip(tab, Get(S.WorksheetLoadingTip));
-        }
-        else if (pending)
-        {
-            ToolTip.SetTip(tab, Get(S.WorksheetLoadTip));
-        }
-        tab.Click += async (_, _) => await this.SwitchToSheetAsync(sheet);
-
-        // Double-click a tab to rename it inline.
-        tab.AddHandler(PointerPressedEvent, (_, e) =>
-        {
-            if (e.ClickCount >= 2)
-            {
-                this.BeginRenameTab(sheet, tab);
-            }
-        }, Avalonia.Interactivity.RoutingStrategies.Tunnel);
-
-        // Right-click: Rename / Delete.
-        MenuFlyout menu = new();
-        MenuItem rename = new() { Header = Get(S.Rename), IsEnabled = !this.IsReadOnly };
-        rename.Click += (_, _) => this.BeginRenameTab(sheet, tab);
-        MenuItem delete = new() { Header = Get(S.Delete), IsEnabled = this.CanDeleteSheet(sheet) };
-        delete.Click += (_, _) => this.DeleteSheet(sheet);
-        menu.Items.Add(rename);
-        menu.Items.Add(delete);
-        tab.ContextFlyout = menu;
-        return tab;
-    }
-
-    // Swaps a tab's label for an inline editor to rename the sheet.
-    private void BeginRenameTab(SpreadsheetViewModel sheet, Button tab)
-    {
-        if (this.IsReadOnly)
-        {
-            return;
-        }
-
-        TextBox box = new()
-        {
-            Text = sheet.Name,
-            MinWidth = 70,
-            Padding = new Thickness(2, 0),
-        };
-        tab.Content = box;
-        void Commit()
-        {
-            this.RenameSheet(sheet, box.Text ?? sheet.Name);
-            this.RebuildTabs();
-        }
-
-        box.KeyDown += (_, e) =>
-        {
-            if (e.Key == Avalonia.Input.Key.Enter) { Commit(); e.Handled = true; }
-            else if (e.Key == Avalonia.Input.Key.Escape) { this.RebuildTabs(); e.Handled = true; }
-        };
-        box.LostFocus += (_, _) => Commit();
-        Dispatcher.UIThread.Post(() => { box.Focus(); box.SelectAll(); });
     }
 
     // ----- Active cell -----
