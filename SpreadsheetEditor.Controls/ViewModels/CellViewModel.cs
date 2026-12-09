@@ -5,6 +5,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
 
+using Avalonia.Layout;
 using Avalonia.Media;
 
 using CommunityToolkit.Mvvm.ComponentModel;
@@ -65,6 +66,8 @@ public partial class CellViewModel : ObservableObject
     private bool wrapText;
 
     public CellAppearance? Appearance { get; set; }
+
+    internal VerticalAlignment VerticalAlignment => this.Appearance?.VerticalAlignment ?? VerticalAlignment.Bottom;
 
     // The computed result of a formula cell (set by the engine); null for non-formula cells.
     [ObservableProperty]

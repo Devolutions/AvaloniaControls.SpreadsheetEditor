@@ -114,7 +114,10 @@ public partial class SpreadsheetGrid
             border.PointerPressed += this.OnPressed;
             border.PointerMoved += this.OnMoved;
             border.PointerReleased += this.OnReleased;
-            border.PointerCaptureLost += (_, _) => this.pointer = null;
+            border.PointerCaptureLost += (_, _) =>
+            {
+                this.pointer = null;
+            };
         }
 
         public void Bind(CellViewModel? cell, CellAddress address)
@@ -143,7 +146,7 @@ public partial class SpreadsheetGrid
             }
             if (e.ClickCount >= 2)
             {
-                this.owner.BeginEdit(this.Address);
+                this.owner.BeginEdit(this.Address, e.GetPosition(this.owner));
                 return;
             }
             if (e.KeyModifiers.HasFlag(KeyModifiers.Shift))
@@ -159,9 +162,10 @@ public partial class SpreadsheetGrid
 
         private void OnMoved(object? sender, PointerEventArgs e)
         {
-            if (!this.owner.rangeDragging || !ReferenceEquals(e.Pointer.Captured, this.border)) return;
+            if (!ReferenceEquals(e.Pointer.Captured, this.border)) return;
             Point point = e.GetPosition(this.owner.cells);
-            this.owner.ExtendSelectionTo(new CellAddress(this.owner.RowAtY(point.Y), this.owner.ColAtX(point.X)));
+            CellAddress address = new(this.owner.RowAtY(point.Y), this.owner.ColAtX(point.X));
+            if (this.owner.rangeDragging) this.owner.ExtendSelectionTo(address);
         }
 
         private void OnReleased(object? sender, PointerReleasedEventArgs e)
@@ -232,7 +236,7 @@ public partial class SpreadsheetGrid
         {
             if (this.cell is not { } cell) return;
             SheetCellValueRule? rule = this.owner.FindCellValueRule(this.address.Row, this.address.Column, cell);
-            this.text.VerticalAlignment = cell.Appearance?.VerticalAlignment ?? VerticalAlignment.Center;
+            this.text.VerticalAlignment = cell.VerticalAlignment;
             this.text.Margin = cell.Appearance is not null ? new Thickness(4, 0) : new Thickness(4, cell.WrapText ? 0 : 2);
             this.text.TextTrimming = this.spilling || cell.WrapText ? TextTrimming.None : TextTrimming.CharacterEllipsis;
             this.text.TextWrapping = cell.WrapText ? TextWrapping.Wrap : TextWrapping.NoWrap;

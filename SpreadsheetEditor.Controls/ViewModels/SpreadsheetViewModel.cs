@@ -851,6 +851,7 @@ public partial class SpreadsheetViewModel : ObservableObject
         this.formulaVersion++;
         index = Math.Clamp(index, 0, this.RowCount);
         count = Math.Clamp(count, 1, 1000);
+        this.SnapshotHistoryBeforeRowChange();
         for (int i = 0; i < count; i++)
         {
             RowViewModel row = new(index + i + 1, this.ColumnCount);
@@ -886,6 +887,7 @@ public partial class SpreadsheetViewModel : ObservableObject
         }
         index = Math.Clamp(index, 0, this.RowCount - 1);
         count = Math.Clamp(count, 1, this.RowCount - index);
+        this.SnapshotHistoryBeforeRowChange();
         for (int i = 0; i < count; i++)
         {
             this.sourceHiddenRows.Remove(this.Rows[index]);
@@ -936,6 +938,7 @@ public partial class SpreadsheetViewModel : ObservableObject
             return;
         }
 
+        this.SnapshotHistoryBeforeRowChange();
         this.CalculationVersion++;
         this.formulaVersion++;
         this.engine.InvalidateCache();
@@ -1376,15 +1379,59 @@ public partial class SpreadsheetViewModel : ObservableObject
     public List<List<CellData>> ToCellData() =>
         this.Rows.Select(r => r.Cells.Select(c => c.ToData()).ToList()).ToList();
 
-    // ----- Undo / redo (snapshot-based; covers cells and merges, not charts) -----
+    // ----- Undo / redo for cell edits and worksheet snapshots -----
 
     private const int MaxUndoDepth = 100;
-    private readonly List<CellSnapshot> undoStack = new();
-    private readonly List<CellSnapshot> redoStack = new();
+    private readonly List<UndoEntry> undoStack = new();
+    private readonly List<UndoEntry> redoStack = new();
 
-    private sealed record CellSnapshot(List<List<CellData>> Cells, MergeRange[] Merges);
+    private abstract record UndoEntry;
+    private sealed record CellSnapshot(List<List<CellData>> Cells, MergeRange[] Merges,
+        Dictionary<CellAddress, IReadOnlyList<CellRun>> RichText) : UndoEntry;
+    private sealed record CellChanges(IReadOnlyDictionary<CellAddress, CellEditValue> Cells) : UndoEntry;
 
-    private CellSnapshot CaptureCells() => new(this.ToCellData(), this.Merges.ToArray());
+    private CellSnapshot CaptureCells()
+    {
+        List<List<CellData>> cells = new(this.RowCount);
+        Dictionary<CellAddress, IReadOnlyList<CellRun>> richText = new();
+        for (int row = 0; row < this.RowCount; row++)
+        {
+            AvaloniaList<CellViewModel> source = this.Rows[row].Cells;
+            List<CellData> data = new(source.Count);
+            for (int column = 0; column < source.Count; column++)
+            {
+                CellViewModel cell = source[column];
+                data.Add(cell.ToData());
+                if (cell.Runs is { Count: > 0 } runs) richText.Add(new(row, column), runs.ToArray());
+            }
+            cells.Add(data);
+        }
+        return new CellSnapshot(cells, this.Merges.ToArray(), richText);
+    }
+
+    private void SnapshotHistoryBeforeRowChange()
+    {
+        // Row operations can move cells without creating an undo point. Expand the latest edit
+        // into a snapshot so Undo restores the original positions before replaying older edits.
+        if (this.undoStack.LastOrDefault() is CellChanges changes)
+        {
+            CellSnapshot snapshot = this.CaptureCells();
+            foreach ((CellAddress address, CellEditValue value) in changes.Cells)
+            {
+                if (!this.IsValid(address)) continue;
+                snapshot.Cells[address.Row][address.Column] = value.Data;
+                if (value.Runs is { Count: > 0 } runs) snapshot.RichText[address] = runs;
+                else snapshot.RichText.Remove(address);
+            }
+            this.undoStack[^1] = snapshot;
+        }
+
+        if (this.redoStack.Count > 0)
+        {
+            this.redoStack.Clear();
+            this.UndoStateChanged?.Invoke();
+        }
+    }
 
     public bool CanUndo => this.undoStack.Count > 0;
 
@@ -1398,13 +1445,19 @@ public partial class SpreadsheetViewModel : ObservableObject
     public void Checkpoint()
     {
         CellSnapshot snapshot = this.CaptureCells();
-        if (this.undoStack.Count > 0 && SameCells(this.undoStack[^1].Cells, snapshot.Cells) &&
-            this.undoStack[^1].Merges.SequenceEqual(snapshot.Merges))
+        if (this.undoStack.LastOrDefault() is CellSnapshot previous && SameCells(previous.Cells, snapshot.Cells) &&
+            previous.Merges.SequenceEqual(snapshot.Merges) && previous.RichText.Count == snapshot.RichText.Count &&
+            previous.RichText.All(pair => snapshot.RichText.TryGetValue(pair.Key, out IReadOnlyList<CellRun>? runs) && runs.SequenceEqual(pair.Value)))
         {
             return;
         }
 
-        this.undoStack.Add(snapshot);
+        this.PushUndo(snapshot);
+    }
+
+    private void PushUndo(UndoEntry entry)
+    {
+        this.undoStack.Add(entry);
         if (this.undoStack.Count > MaxUndoDepth)
         {
             this.undoStack.RemoveAt(0);
@@ -1421,11 +1474,9 @@ public partial class SpreadsheetViewModel : ObservableObject
             return;
         }
 
-        this.redoStack.Add(this.CaptureCells());
-        CellSnapshot snapshot = this.undoStack[^1];
+        UndoEntry entry = this.undoStack[^1];
         this.undoStack.RemoveAt(this.undoStack.Count - 1);
-        this.SetMerges(snapshot.Merges);
-        this.RestoreCells(snapshot.Cells);
+        this.redoStack.Add(this.RestoreUndo(entry));
         this.UndoStateChanged?.Invoke();
     }
 
@@ -1436,20 +1487,42 @@ public partial class SpreadsheetViewModel : ObservableObject
             return;
         }
 
-        this.undoStack.Add(this.CaptureCells());
-        CellSnapshot snapshot = this.redoStack[^1];
+        UndoEntry entry = this.redoStack[^1];
         this.redoStack.RemoveAt(this.redoStack.Count - 1);
-        this.SetMerges(snapshot.Merges);
-        this.RestoreCells(snapshot.Cells);
+        this.undoStack.Add(this.RestoreUndo(entry));
         this.UndoStateChanged?.Invoke();
+    }
+
+    private UndoEntry RestoreUndo(UndoEntry entry)
+    {
+        if (entry is CellChanges changes)
+        {
+            Dictionary<CellAddress, CellEditValue> inverse = new();
+            this.RunBatch(() =>
+            {
+                foreach ((CellAddress address, CellEditValue value) in changes.Cells)
+                {
+                    if (this.GetCell(address) is not { } cell) continue;
+                    inverse[address] = CellEditValue.Capture(cell);
+                    value.Restore(cell);
+                }
+            });
+            return new CellChanges(inverse);
+        }
+
+        CellSnapshot snapshot = (CellSnapshot)entry;
+        CellSnapshot previous = this.CaptureCells();
+        this.SetMerges(snapshot.Merges);
+        this.RestoreCells(snapshot);
+        return previous;
     }
 
     // Restores a cell snapshot in place — resizes to the snapshot's dimensions and re-applies each
     // cell — WITHOUT touching charts/merges/images/names (so undo of an edit keeps those intact).
-    private void RestoreCells(List<List<CellData>> snapshot)
+    private void RestoreCells(CellSnapshot snapshot)
     {
-        int rows = Math.Max(snapshot.Count, 1);
-        int cols = Math.Max(snapshot.Count == 0 ? 1 : snapshot.Max(r => r.Count), 1);
+        int rows = Math.Max(snapshot.Cells.Count, 1);
+        int cols = Math.Max(snapshot.Cells.Count == 0 ? 1 : snapshot.Cells.Max(r => r.Count), 1);
         this.EnsureSize(rows, cols);
         while (this.RowCount > rows)
         {
@@ -1466,11 +1539,13 @@ public partial class SpreadsheetViewModel : ObservableObject
         }
 
         this.suspendRecalc = true;
-        for (int r = 0; r < snapshot.Count; r++)
+        for (int r = 0; r < snapshot.Cells.Count; r++)
         {
-            for (int c = 0; c < snapshot[r].Count && c < this.Rows[r].Cells.Count; c++)
+            for (int c = 0; c < snapshot.Cells[r].Count && c < this.Rows[r].Cells.Count; c++)
             {
-                this.Rows[r].Cells[c].ApplyData(snapshot[r][c]);
+                CellViewModel cell = this.Rows[r].Cells[c];
+                cell.ApplyData(snapshot.Cells[r][c]);
+                if (snapshot.RichText.TryGetValue(new(r, c), out IReadOnlyList<CellRun>? runs)) cell.SetRichRuns(runs.ToList());
             }
         }
 

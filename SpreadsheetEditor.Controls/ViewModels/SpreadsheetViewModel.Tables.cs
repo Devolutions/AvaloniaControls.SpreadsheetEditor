@@ -138,6 +138,7 @@ public partial class SpreadsheetViewModel
                 StringComparer.CurrentCultureIgnoreCase.Compare(left.Key, right.Key);
             return comparison == 0 ? left.OriginalRow.CompareTo(right.OriginalRow) : descending ? -comparison : comparison;
         });
+        this.SnapshotHistoryBeforeRowChange();
         this.CalculationVersion++;
         this.formulaVersion++;
         this.engine.InvalidateCache();

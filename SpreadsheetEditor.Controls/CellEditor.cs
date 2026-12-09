@@ -4,9 +4,12 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 
+using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.Documents;
+using Avalonia.Controls.Documents.Primitives;
 using Avalonia.Controls.Documents.TextModel;
+using Avalonia.Controls.Presenters;
 using Avalonia.Controls.Primitives;
 using Avalonia.Layout;
 using Avalonia.Media;
@@ -28,6 +31,7 @@ public class CellEditor : Decorator
     private readonly RichTextEditor? rich;
     private readonly TextBox? plain;
     private CellViewModel? cell;
+    private EditSnapshot loadedContent;
     private bool loading;      // suppress write-back while we (re)load the document/text
     private bool committing;   // re-entrancy guard while extracting runs back to the cell
 
@@ -36,27 +40,25 @@ public class CellEditor : Decorator
         try
         {
             // Strip the editor's default chrome (border/corner/padding/background/min-size) so it
-            // fills the cell flat instead of rendering as a small rounded floating box. Vertical text
-            // centering is handled via the document's PagePadding in BuildDocument.
+            // sits flat inside the cell. Its vertical alignment follows the cell's formatting.
             this.rich = new RichTextEditor
             {
                 AcceptsReturn = false,
                 ShowToolbar = false,
                 ShowPageBounds = false,
-                ShowBlockAdorners = false,
+                // Avalonia draws the text selection on the block adorner layer.
+                ShowBlockAdorners = true,
                 // Suppress the editor's floating selection flyout (a mini formatting popup with a
                 // dropdown). All its formatting lives in the grid's top toolbar instead.
                 ShowSelectionFlyout = false,
                 HorizontalAlignment = HorizontalAlignment.Stretch,
-                VerticalAlignment = VerticalAlignment.Stretch,
                 BorderThickness = new(0),
                 Padding = new(0),
                 CornerRadius = new(0),
                 Background = Brushes.Transparent,
                 MinHeight = 0,
                 MinWidth = 0,
-                // Stripping the chrome also drops the default selection/caret brushes — set them so
-                // click-drag text selection shows a blue highlight and the caret is visible.
+                // Keep the highlight translucent so the cell's text stays readable while selected.
                 SelectionBrush = new SolidColorBrush(Avalonia.Media.Color.FromArgb(0x66, 0x1A, 0x73, 0xE8)),
                 // The grid supplies the worksheet's Automatic colour; explicit run colours remain independent.
                 Foreground = this.automaticForeground,
@@ -72,7 +74,10 @@ public class CellEditor : Decorator
 
             this.rich.ContentChanged += (_, _) => this.CommitFromRich();
             this.rich.SelectionChanged += (_, _) => this.SelectionFormatChanged?.Invoke(this, EventArgs.Empty);
-            this.Child = this.rich;
+            this.Child = new Grid
+            {
+                Children = { this.rich, new CellSelectionCaret(this.rich) },
+            };
         }
         catch
         {
@@ -84,17 +89,10 @@ public class CellEditor : Decorator
                 Background = Brushes.Transparent,
                 Foreground = this.automaticForeground,
                 CaretBrush = this.automaticForeground,
-                Padding = new(4, 2),
-                AcceptsReturn = false,
-                VerticalContentAlignment = VerticalAlignment.Center,
+                Padding = new(2, 0),
+                AcceptsReturn = true,
             };
-            this.plain.TextChanged += (_, _) =>
-            {
-                if (!this.loading && this.cell is not null)
-                {
-                    this.cell.Text = this.plain.Text ?? string.Empty;
-                }
-            };
+            this.plain.TextChanged += (_, _) => this.CommitFromPlain();
             this.Child = this.plain;
         }
     }
@@ -111,16 +109,34 @@ public class CellEditor : Decorator
 
     // Raised when the rich editor's caret/selection changes (so the toolbar can re-sync).
     public event EventHandler? SelectionFormatChanged;
+    internal event Action<CellViewModel>? ContentEdited;
+
+    internal void Synchronize(CellViewModel cell)
+    {
+        // Moving or repainting the editor must keep the document that owns the caret and selection.
+        if (ReferenceEquals(this.cell, cell) &&
+            (this.loading || this.committing || this.loadedContent == EditSnapshot.From(cell))) return;
+
+        this.Load(cell);
+    }
+
+    internal void EndEdit()
+    {
+        this.cell = null;
+        this.loadedContent = default;
+    }
 
     // Points the editor at a cell and loads its content.
     public void Load(CellViewModel cell)
     {
         this.cell = cell;
+        this.loadedContent = EditSnapshot.From(cell);
         this.loading = true;
         try
         {
             if (this.rich is not null)
             {
+                this.rich.VerticalAlignment = cell.VerticalAlignment;
                 this.rich.Document = BuildDocument(cell);
             }
             else if (this.plain is not null)
@@ -130,6 +146,7 @@ public class CellEditor : Decorator
                 this.plain.FontStyle = cell.FontStyle;
                 this.plain.FontSize = cell.FontSize;
                 this.plain.TextAlignment = cell.TextAlignment;
+                this.plain.VerticalContentAlignment = cell.VerticalAlignment;
                 this.plain.Foreground = cell.Foreground ?? this.automaticForeground;
                 if (!string.IsNullOrWhiteSpace(cell.FontFamily))
                 {
@@ -173,6 +190,93 @@ public class CellEditor : Decorator
         {
             this.plain.CaretIndex = this.plain.Text?.Length ?? 0;
         }
+    }
+
+    internal void FocusAt(Point point)
+    {
+        if (this.rich is { } rich && ((IInteractiveTextHost)rich).TextView is Visual visual &&
+            visual is ITextView view && this.TranslatePoint(point, visual) is { } textPoint &&
+            view.GetTextPositionFromPoint(textPoint, snapToText: true) is { } position)
+        {
+            (visual as Control)?.Focus();
+            rich.Select(position, position);
+        }
+        else if (this.plain is { } box && box.GetVisualDescendants().OfType<TextPresenter>().FirstOrDefault() is { } presenter &&
+            this.TranslatePoint(point, presenter) is { } local)
+        {
+            box.Focus();
+            box.CaretIndex = presenter.TextLayout.HitTestPoint(local).TextPosition;
+        }
+        else
+        {
+            this.FocusEditor();
+        }
+    }
+
+    internal EditTextSelection? ReadSelection()
+    {
+        if (this.rich?.Selection is { } selection && this.rich.Document?.ContentRange is { } range)
+        {
+            int origin = range.Start.Offset;
+            return new EditTextSelection(range.GetText(), selection.Start.Offset - origin, selection.End.Offset - origin);
+        }
+        return this.plain is { } box ? EditTextSelection.Read(box) : null;
+    }
+
+    internal void ReplaceSelection(int start, int length, string text, bool select)
+    {
+        if (this.rich?.Selection is { TextDocument: { } document } selection && document.ContentStart is { } origin &&
+            origin.GetPositionAtOffset(start, LogicalDirection.Forward) is { } first &&
+            origin.GetPositionAtOffset(start + length, LogicalDirection.Forward) is { } last)
+        {
+            using (document.BeginSelectionContext(selection))
+            using (document.BeginChange())
+            {
+                selection.Select(first, last);
+                selection.ReplaceText(text);
+                TextPointer? currentStart = document.ContentStart;
+                TextPointer? end = currentStart?.GetPositionAtOffset(start + text.Length, LogicalDirection.Forward);
+                if (end is null) return;
+                if (select && currentStart?.GetPositionAtOffset(start, LogicalDirection.Forward) is { } updatedStart)
+                    selection.Select(updatedStart, end);
+                else selection.MoveTo(end, extendSelection: false);
+            }
+        }
+        else if (this.plain is { } box)
+        {
+            EditTextSelection.Replace(box, start, length, text, select);
+        }
+    }
+
+    internal void InsertLineBreak()
+    {
+        if (this.cell is not { } editedCell) return;
+
+        if (this.rich?.Selection is { TextDocument: { } document } selection)
+        {
+            using (document.BeginSelectionContext(selection))
+            using (document.BeginChange())
+            {
+                int afterBreak = selection.Start.Offset + 1;
+                selection.ReplaceText("\n");
+                if (document.ContentStart is { } start &&
+                    start.GetPositionAtOffset(afterBreak - start.Offset, LogicalDirection.Forward) is { } next)
+                {
+                    selection.MoveTo(next, extendSelection: false);
+                }
+            }
+        }
+        else if (this.plain is not null)
+        {
+            this.plain.SelectedText = "\n";
+            this.CommitFromPlain(); // Row layout uses the new text before TextChanged is dispatched.
+        }
+        else
+        {
+            return;
+        }
+
+        editedCell.WrapText = true;
     }
 
     // ----- Formatting the in-cell selection (per-character; springloads for a caret) -----
@@ -370,11 +474,8 @@ public class CellEditor : Decorator
             paragraph.Inlines.Add(new RichRun(string.Empty));
         }
 
-        // The editor host is inset 2px from the cell; pad another 2px so text lines up with the
-        // display TextBlock's 4px left margin. Top padding vertically centers the single line.
-        double hostHeight = Math.Max(22.0, cell.FontSize + 8) - 4; // cell row height minus the 2px insets
-        double topPad = Math.Max(0, (hostHeight - cell.FontSize * 1.3) / 2);
-        FlowDocument document = new() { FontSize = cell.FontSize, PagePadding = new(2, topPad, 0, 0) };
+        // Add 2px to the host's horizontal inset to match the displayed text margins.
+        FlowDocument document = new() { FontSize = cell.FontSize, PagePadding = new(2, 0, 2, 0) };
         document.SetValue(RichTextElement.ForegroundProperty, this.automaticForeground);
         if (!string.IsNullOrWhiteSpace(cell.FontFamily))
         {
@@ -388,7 +489,7 @@ public class CellEditor : Decorator
     // Reads the rich document back into the cell as mixed runs (per-character formatting).
     private void CommitFromRich()
     {
-        if (this.loading || this.committing || this.rich?.Document is not { } doc || this.cell is null)
+        if (this.loading || this.committing || this.rich?.Document is not { } doc || this.cell is not { } editedCell)
         {
             return;
         }
@@ -430,11 +531,16 @@ public class CellEditor : Decorator
             if (coalesced.Count <= 1)
             {
                 CellRun u = coalesced.Count == 1 ? coalesced[0] : new CellRun(string.Empty, false, false, false, null, null);
-                this.cell.SetUniformContent(text, u.Bold, u.Italic, u.Underline, u.Strikethrough, u.Foreground);
+                editedCell.SetUniformContent(text, u.Bold, u.Italic, u.Underline, u.Strikethrough, u.Foreground);
             }
             else
             {
-                this.cell.SetRichRuns(coalesced);
+                editedCell.SetRichRuns(coalesced);
+            }
+            if (ReferenceEquals(this.cell, editedCell))
+            {
+                this.loadedContent = EditSnapshot.From(editedCell);
+                this.ContentEdited?.Invoke(editedCell);
             }
         }
         catch
@@ -445,6 +551,23 @@ public class CellEditor : Decorator
         {
             this.committing = false;
         }
+    }
+
+    private void CommitFromPlain()
+    {
+        if (this.loading || this.committing || this.cell is not { } editedCell || this.plain is null) return;
+
+        this.committing = true;
+        try
+        {
+            editedCell.Text = this.plain.Text ?? string.Empty;
+            if (ReferenceEquals(this.cell, editedCell))
+            {
+                this.loadedContent = this.loadedContent with { Text = editedCell.Text };
+                this.ContentEdited?.Invoke(editedCell);
+            }
+        }
+        finally { this.committing = false; }
     }
 
     private Color? ColorOf(IBrush? brush)
@@ -479,6 +602,15 @@ public class CellEditor : Decorator
     }
 
     private readonly record struct CellRunDraft(char Char, bool Bold, bool Italic, bool Underline, Color? Foreground, bool Strikethrough = false);
+
+    private readonly record struct EditSnapshot(string Text, IReadOnlyList<CellRun>? Runs, string? FontFamily,
+        double FontSize, TextAlignment Alignment, VerticalAlignment VerticalAlignment, bool Bold, bool Italic, bool Underline,
+        bool Strikethrough, Color? Foreground)
+    {
+        public static EditSnapshot From(CellViewModel cell) => new(cell.Text, cell.Runs, cell.FontFamily,
+            cell.FontSize, cell.TextAlignment, cell.VerticalAlignment, cell.Bold, cell.Italic, cell.Underline, cell.Strikethrough,
+            cell.ForegroundColor);
+    }
 
     // ----- Rich selection helpers -----
 

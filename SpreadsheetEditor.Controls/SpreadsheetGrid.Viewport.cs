@@ -270,9 +270,8 @@ public partial class SpreadsheetGrid
         for (int row = previousRows; row < target; row++)
         {
             RowViewModel model = this.sheet.Rows[row];
-            double maxFont = model.Cells.Count == 0 ? CellViewModel.DefaultFontSize : model.Cells.Max(cell => cell.FontSize);
             this.rowHeights[row] = model.IsHidden ? 0 : model.Height is { } height ? height * this.zoom :
-                this.MeasureWrappedRowHeight(row, Math.Max(DefaultRowHeight, maxFont + 8) * this.zoom);
+                this.MeasureAutoRowHeight(row);
             this.rowOffsets[row + 1] = this.rowOffsets[row] + this.rowHeights[row];
         }
         this.UpdateCanvasExtents();

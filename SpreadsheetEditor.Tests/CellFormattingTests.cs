@@ -5,13 +5,19 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Threading.Tasks;
+using Avalonia;
 using Avalonia.Controls;
+using Avalonia.Controls.Documents.Primitives;
+using Avalonia.Controls.Documents.TextModel;
 using Avalonia.Headless;
 using Avalonia.Headless.XUnit;
 using Avalonia.Input;
 using Avalonia.Input.Raw;
+using Avalonia.Layout;
+using Avalonia.Markup.Xaml.Styling;
 using Avalonia.Media;
 using Avalonia.Threading;
+using Avalonia.VisualTree;
 using SpreadsheetEditor.Controls;
 using SpreadsheetEditor.Controls.Localization;
 using SpreadsheetEditor.Controls.Models;
@@ -22,6 +28,73 @@ using Xunit;
 
 public sealed class CellFormattingTests
 {
+    [AvaloniaFact]
+    public async Task BlankWorkbookAlignsTextToTheBottomAndRespectsExplicitAlignment()
+    {
+        Uri theme = new("avares://Avalonia.Controls.RichTextEditor/Themes/Default.axaml");
+        StyleInclude styles = new(theme) { Source = theme };
+        Application.Current!.Styles.Add(styles);
+        Window window = new() { Width = 650, Height = 420 };
+        try
+        {
+            EditorControl editor = new();
+            editor.NewSheet(8, 6);
+            CellAddress bottom = new(0, 0);
+            CellAddress top = new(0, 1);
+            CellAddress middle = new(0, 2);
+            string overflowing = "This in-cell text is wider than its column";
+            editor.ViewModel.Rows[0].Height = 64;
+            editor.ViewModel.Rows[1].Height = 64;
+            editor.ViewModel.SetCell(bottom, "Text");
+            editor.ViewModel.SetCell(top, "Text");
+            editor.ViewModel.SetCell(middle, "Text");
+            editor.ViewModel.SetCell(new CellAddress(1, 0), overflowing);
+            editor.ViewModel.GetCell(top)!.Appearance = new CellAppearance { VerticalAlignment = VerticalAlignment.Top };
+            editor.ViewModel.GetCell(middle)!.Appearance = new CellAppearance
+            {
+                VerticalAlignment = VerticalAlignment.Center,
+                Left = new CellEdge("thin", Colors.Blue),
+            };
+
+            SpreadsheetGrid grid = editor.FindControl<SpreadsheetGrid>("Grid")!;
+            grid.Rebuild();
+            window.Content = editor;
+            window.Show();
+            await Dispatcher.UIThread.InvokeAsync(window.UpdateLayout, DispatcherPriority.SystemIdle);
+            TextBlock[] blocks = grid.GetVisualDescendants().OfType<TextBlock>().ToArray();
+            double TextTop(CellAddress address) => blocks.Single(block => block.Name == "CellText" && Equals(block.Tag, address))
+                .TranslatePoint(default, grid)!.Value.Y;
+            Assert.True(TextTop(top) < TextTop(middle));
+            Assert.True(TextTop(middle) < TextTop(bottom));
+            TextBlock spill = Assert.Single(blocks, block => block.Inlines?.OfType<Avalonia.Controls.Documents.Run>()
+                .Any(run => run.Text == overflowing) == true);
+            Assert.Equal(VerticalAlignment.Bottom, spill.VerticalAlignment);
+            Assert.True(spill.Bounds.Top > 30);
+
+            grid.FocusCell();
+            await Dispatcher.UIThread.InvokeAsync(window.UpdateLayout, DispatcherPriority.SystemIdle);
+            CellEditor cellEditor = Assert.Single(grid.GetVisualDescendants().OfType<CellEditor>());
+            RichTextEditor rich = Assert.Single(cellEditor.GetVisualDescendants().OfType<RichTextEditor>());
+            ITextView view = ((IInteractiveTextHost)rich).TextView!;
+            TextPointer start = rich.Document!.ContentStart!;
+            Rect rect = view.GetRectangleFromTextPosition(start, start.LogicalDirection);
+            Assert.True(((Visual)view).TranslatePoint(rect.Position, cellEditor)!.Value.Y > cellEditor.Bounds.Height / 2);
+
+            using MemoryStream stream = new();
+            editor.SaveXlsx(stream);
+            stream.Position = 0;
+            using ClosedXML.Excel.XLWorkbook saved = new(stream);
+            Assert.Equal(ClosedXML.Excel.XLAlignmentVerticalValues.Bottom, saved.Worksheet(1).Cell(1, 1).Style.Alignment.Vertical);
+            Assert.Equal(ClosedXML.Excel.XLAlignmentVerticalValues.Top, saved.Worksheet(1).Cell(1, 2).Style.Alignment.Vertical);
+            Assert.Equal(ClosedXML.Excel.XLAlignmentVerticalValues.Center, saved.Worksheet(1).Cell(1, 3).Style.Alignment.Vertical);
+        }
+        finally
+        {
+            window.Close();
+            Application.Current.Styles.Remove(styles);
+        }
+    }
+
     [Theory]
     [InlineData(CellMergeMode.Merge)]
     [InlineData(CellMergeMode.Center)]

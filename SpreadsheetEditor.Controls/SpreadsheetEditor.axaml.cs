@@ -17,6 +17,7 @@ using System.Threading.Tasks;
 using Avalonia;
 using Avalonia.Automation;
 using Avalonia.Controls;
+using Avalonia.Controls.Primitives;
 using Avalonia.Data;
 using Avalonia.Input;
 using Avalonia.Interactivity;
@@ -133,7 +134,7 @@ public partial class SpreadsheetEditor : UserControl
     private CellViewModel? activeCell;
 
     private TextBox? formulaBar;
-    private SpreadsheetViewModel? formulaBarEditSheet;
+    private CellEdit? formulaBarEdit;
 
     private bool suppressToolbar;
 
@@ -1030,7 +1031,7 @@ public partial class SpreadsheetEditor : UserControl
     private bool IsActivelyEditing(SpreadsheetViewModel sheet) =>
         ReferenceEquals(sheet, this.vm) &&
         (this.Grid.IsEditing ||
-         (ReferenceEquals(this.formulaBarEditSheet, sheet) && this.formulaBar?.IsFocused == true));
+         (ReferenceEquals(this.formulaBarEdit?.Sheet, sheet) && this.formulaBar?.IsFocused == true));
 
     private void CompleteDeferredEditRecalculation(SpreadsheetViewModel sheet)
     {
@@ -1322,6 +1323,8 @@ public partial class SpreadsheetEditor : UserControl
 
     private void CancelWorkbookLoad()
     {
+        this.CompleteFormulaBarEdit();
+        this.Grid.SuspendEditor();
         this.CancelWorkbookCalculation(clearPending: true);
         this.workbookLoadGeneration++;
         this.workbookLoadCancellation?.Cancel();
@@ -1343,7 +1346,6 @@ public partial class SpreadsheetEditor : UserControl
         this.workbookChangedCells.Clear();
         this.deferredEditRecalculations.Clear();
         this.editDirtyNotifications.Clear();
-        this.formulaBarEditSheet = null;
         this.pendingSheetActivationIndex = null;
         this.pendingWorksheetLink = null;
         this.CancelScheduledEditRecalculations();
@@ -1378,7 +1380,7 @@ public partial class SpreadsheetEditor : UserControl
     {
         if (!e.KeyModifiers.HasFlag(KeyModifiers.Control))
         {
-            if (e.Key == Key.Escape && this.FindReplaceBar.IsVisible)
+            if (e.Key == Key.Escape && this.FindReplaceBar.IsVisible && !this.Grid.IsEditing && this.formulaBarEdit is null)
             {
                 this.CloseFindReplace();
                 e.Handled = true;
@@ -1386,7 +1388,13 @@ public partial class SpreadsheetEditor : UserControl
             return;
         }
 
-        if (e.Key == Key.F)
+        if (this.Grid.IsKeyboardFocusWithin && !this.Grid.IsEditing && e.Key is Key.Z or Key.Y)
+        {
+            if (e.Key == Key.Y || e.KeyModifiers.HasFlag(KeyModifiers.Shift)) this.Redo();
+            else this.Undo();
+            e.Handled = true;
+        }
+        else if (e.Key == Key.F)
         {
             this.ShowFindReplace(focusReplace: false);
             e.Handled = true;
@@ -2078,6 +2086,8 @@ public partial class SpreadsheetEditor : UserControl
 
     public void Undo()
     {
+        this.Grid.SuspendEditor();
+        this.CompleteFormulaBarEdit();
         if (this.IsActiveSheetReadOnly || !this.vm.CanUndo)
         {
             return;
@@ -2093,6 +2103,8 @@ public partial class SpreadsheetEditor : UserControl
 
     public void Redo()
     {
+        this.Grid.SuspendEditor();
+        this.CompleteFormulaBarEdit();
         if (this.IsActiveSheetReadOnly || !this.vm.CanRedo)
         {
             return;
@@ -2345,30 +2357,101 @@ public partial class SpreadsheetEditor : UserControl
     // DataContext is the active cell), so it shows and edits the cell content live.
     private void CreateFormulaBar()
     {
-        this.formulaBar = new TextBox { VerticalContentAlignment = VerticalAlignment.Center };
+        this.formulaBar = new TextBox
+        {
+            AcceptsReturn = true,
+            MaxLines = 1,
+            TextWrapping = TextWrapping.NoWrap,
+            VerticalContentAlignment = VerticalAlignment.Center,
+        };
+        ScrollViewer.SetHorizontalScrollBarVisibility(this.formulaBar, ScrollBarVisibility.Hidden);
+        ScrollViewer.SetVerticalScrollBarVisibility(this.formulaBar, ScrollBarVisibility.Hidden);
         this.formulaBar.Bind(TextBox.TextProperty, new Binding(nameof(CellViewModel.Text))
         {
             Mode = BindingMode.TwoWay,
             UpdateSourceTrigger = UpdateSourceTrigger.PropertyChanged,
         });
 
-        // Clicking into the formula bar moves the single cursor here: hide the in-cell editor so the
-        // caret only exists in one place, and record a pre-edit undo checkpoint.
+        // The formula bar and in-cell editor share commit, cancel and range-entry behavior.
         this.formulaBar.GotFocus += (_, _) =>
         {
-            this.vm.Checkpoint();
             this.Grid.SuspendEditor();
-            this.formulaBarEditSheet = this.vm;
+            this.BeginFormulaBarEdit();
         };
-        this.formulaBar.LostFocus += (_, _) =>
+        this.formulaBar.LostFocus += (_, _) => this.CompleteFormulaBarEdit();
+        this.formulaBar.TextChanged += (_, _) => this.Grid.RefreshFormulaReferenceOutline();
+        this.formulaBar.PropertyChanged += (_, e) =>
         {
-            if (this.formulaBarEditSheet is { } editedSheet)
-            {
-                this.formulaBarEditSheet = null;
-                this.CompleteDeferredEditRecalculation(editedSheet);
-            }
+            if (e.Property == TextBox.SelectionStartProperty || e.Property == TextBox.SelectionEndProperty)
+                this.Grid.RefreshFormulaReferenceOutline();
         };
+        this.formulaBar.AddHandler(KeyDownEvent, this.OnFormulaBarKeyDown, RoutingStrategies.Tunnel);
+        this.Grid.FormulaBar = this.formulaBar;
         this.EditorHost.Child = this.formulaBar;
+    }
+
+    private void BeginFormulaBarEdit()
+    {
+        if (!this.IsActiveSheetReadOnly)
+        {
+            this.formulaBarEdit ??= CellEdit.Begin(this.vm, this.vm.ActiveCell, this.Grid.SelectionRange);
+        }
+    }
+
+    private void CompleteFormulaBarEdit(bool cancel = false, bool fillSelection = false)
+    {
+        if (this.formulaBarEdit is not { } edit) return;
+
+        this.formulaBarEdit = null;
+        this.Grid.ResetFormulaReferencePicking();
+        this.Grid.ApplyCellUpdates(() => edit.Sheet.FinishCellEdit(edit, cancel, fillSelection));
+        if (cancel || fillSelection) this.Grid.Rebuild();
+        else edit.Sheet.GetCell(edit.Address)?.RefreshDisplay();
+        this.CompleteDeferredEditRecalculation(edit.Sheet);
+    }
+
+    private void OnFormulaBarKeyDown(object? sender, KeyEventArgs e)
+    {
+        bool shift = e.KeyModifiers.HasFlag(KeyModifiers.Shift);
+        switch (e.Key)
+        {
+            case Key.Escape:
+                this.CompleteFormulaBarEdit(cancel: true);
+                this.Grid.FocusForSelection();
+                break;
+            case Key.Enter when e.KeyModifiers == KeyModifiers.Control:
+                this.CompleteFormulaBarEdit(fillSelection: !this.IsActiveSheetReadOnly);
+                this.Grid.FocusForSelection();
+                break;
+            case Key.Enter when e.KeyModifiers == KeyModifiers.Alt:
+                if (this.formulaBar is { IsReadOnly: false } bar && this.activeCell is { } cell)
+                {
+                    this.Grid.ApplyCellUpdates(() =>
+                    {
+                        bar.SelectedText = "\n";
+                        cell.WrapText = true;
+                    });
+                    this.Grid.Rebuild();
+                }
+                break;
+            case Key.Enter:
+            case Key.Tab:
+                this.CompleteFormulaBarEdit();
+                int direction = shift ? -1 : 1;
+                this.Grid.MoveAfterEntry(e.Key == Key.Enter ? direction : 0, e.Key == Key.Tab ? direction : 0);
+                break;
+            case Key.F2 when this.Grid.ToggleFormulaPointMode():
+            case Key.F4 when e.KeyModifiers == KeyModifiers.None && this.Grid.TryCycleFormulaReference():
+                break;
+            case Key.Up when this.Grid.TryMoveFormulaReference(-1, 0, shift):
+            case Key.Down when this.Grid.TryMoveFormulaReference(1, 0, shift):
+            case Key.Left when this.Grid.TryMoveFormulaReference(0, -1, shift):
+            case Key.Right when this.Grid.TryMoveFormulaReference(0, 1, shift):
+                break;
+            default:
+                return;
+        }
+        e.Handled = true;
     }
 
     // ----- Sheet tabs -----
@@ -2381,11 +2464,7 @@ public partial class SpreadsheetEditor : UserControl
             return;
         }
 
-        if (this.formulaBarEditSheet is { } formulaSheet)
-        {
-            this.formulaBarEditSheet = null;
-            this.CompleteDeferredEditRecalculation(formulaSheet);
-        }
+        this.CompleteFormulaBarEdit();
         this.Grid.SuspendEditor();
         this.DetachActiveCell();
         this.vm = this.sheets[index];
@@ -2518,9 +2597,10 @@ public partial class SpreadsheetEditor : UserControl
         this.pendingChartInputChanges.Remove(sheet);
         this.deferredEditRecalculations.Remove(sheet);
         this.editDirtyNotifications.Remove(sheet);
-        if (ReferenceEquals(this.formulaBarEditSheet, sheet))
+        if (ReferenceEquals(this.formulaBarEdit?.Sheet, sheet))
         {
-            this.formulaBarEditSheet = null;
+            this.formulaBarEdit = null;
+            this.Grid.ResetFormulaReferencePicking();
         }
         this.CancelScheduledEditRecalculation(sheet);
         if (this.stagedSheetIndexes.Remove(sheet, out int stagedIndex))
@@ -2613,11 +2693,13 @@ public partial class SpreadsheetEditor : UserControl
 
         this.SyncToolbar(this.activeCell);
         this.ApplyReadOnly(raiseEvent: false);
+        if (this.formulaBar?.IsFocused == true) this.BeginFormulaBarEdit();
         this.SelectionChanged?.Invoke(this, EventArgs.Empty);
     }
 
     private void DetachActiveCell()
     {
+        this.CompleteFormulaBarEdit();
         if (this.formulaBar is not null)
         {
             this.formulaBar.DataContext = null;

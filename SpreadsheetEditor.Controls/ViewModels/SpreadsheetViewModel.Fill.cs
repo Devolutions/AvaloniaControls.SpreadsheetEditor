@@ -37,18 +37,7 @@ public partial class SpreadsheetViewModel
             {
                 CellData cell = this.Rows[source.Row + row].Cells[source.Column + column].ToData();
                 data[row][column] = cell;
-                if (FormulaEngine.IsFormula(cell.Text))
-                {
-                    try
-                    {
-                        relativeFormulas[row][column] = FormulaConverter.ToR1C1(
-                            cell.Text[1..], source.Row + row + 1, source.Column + column + 1);
-                    }
-                    catch (ParsingException)
-                    {
-                        // Preserve a malformed/unsupported formula verbatim, just like copying it.
-                    }
-                }
+                relativeFormulas[row][column] = GetRelativeFormula(cell.Text, new(source.Row + row, source.Column + column));
             }
         }
 
@@ -108,6 +97,20 @@ public partial class SpreadsheetViewModel
             this.Recalculate();
         }
         return true;
+    }
+
+    private static string? GetRelativeFormula(string text, CellAddress source)
+    {
+        if (!FormulaEngine.IsFormula(text)) return null;
+        try
+        {
+            return FormulaConverter.ToR1C1(text[1..], source.Row + 1, source.Column + 1);
+        }
+        catch (ParsingException)
+        {
+            // Copy a malformed or unsupported formula verbatim.
+            return null;
+        }
     }
 
     private static bool Intersects(CellRange range, MergeRange merge) =>

@@ -24,6 +24,7 @@ using Avalonia.Interactivity;
 using Avalonia.Layout;
 using Avalonia.Media;
 using Avalonia.Media.Imaging;
+using Avalonia.Media.TextFormatting;
 using Avalonia.Reactive;
 using Avalonia.Styling;
 using Avalonia.Threading;
@@ -147,6 +148,7 @@ public partial class SpreadsheetGrid : UserControl
     // the Pro RichTextEditor (per-character formatting) with a plain-TextBox fallback. Wrapped in an
     // opaque Border so it covers the display text beneath it.
     private readonly CellEditor editor = new();
+    private const double CellEditorInset = 2;
     private readonly Border editorHost;
     private readonly Border cornerBox;
 
@@ -167,8 +169,11 @@ public partial class SpreadsheetGrid : UserControl
     // Tracks an active editing session so that when it ends (commit) we recompute text spill once —
     // a cell whose text just grew past its width needs to overflow into empty neighbours (Excel-style),
     // which the spill overlay only picks up on a rebuild. Done on commit, not per keystroke.
-    private bool editingSession;
-    private CellAddress? editingAddress;
+    private CellEdit? cellEdit;
+    private bool editingSession => this.cellEdit is not null;
+    private CellAddress? editingAddress => this.cellEdit?.Address;
+    private readonly HashSet<int> editedRowsToFit = new();
+    private bool editRowFitPending;
     private bool applyingCellFormat;
 
     private bool editorSuspended
@@ -179,33 +184,39 @@ public partial class SpreadsheetGrid : UserControl
             if (!value)
             {
                 this.editorSuspendedField = false;
-                if (!this.editingSession)
+                if (this.cellEdit is null && this.sheet is { } sheet)
                 {
-                    this.editingAddress = this.sheet?.ActiveCell;
-                    this.editingSession = true; // editing started
+                    CellAddress address = sheet.ActiveCell;
+                    foreach (MergeRange merge in sheet.Merges)
+                    {
+                        if (address.Row >= merge.Row && address.Row < merge.Row + merge.RowSpan &&
+                            address.Column >= merge.Column && address.Column < merge.Column + merge.ColumnSpan)
+                        {
+                            address = new CellAddress(merge.Row, merge.Column);
+                            break;
+                        }
+                    }
+                    this.cellEdit = CellEdit.Begin(sheet, address, this.SelectionRange);
                 }
                 return;
             }
 
-            this.editorSuspendedField = true;
-            if (this.editingSession)
-            {
-                this.editingSession = false;
-                CellAddress? address = this.editingAddress;
-                this.editingAddress = null;
-                if (this.sheet is { } editedSheet)
-                {
-                    // Text changes were intentionally skipped while the opaque editor covered the
-                    // display cell. Refresh only that cell now; its subscriber requests a rebuild
-                    // only if text overflow actually requires a different layout.
-                    if (address is { } editedAddress)
-                    {
-                        editedSheet.GetCell(editedAddress)?.RefreshDisplay();
-                    }
-                    this.EditCompleted?.Invoke(editedSheet);
-                }
-            }
+            this.FinishEdit();
         }
+    }
+
+    private void FinishEdit(bool cancel = false, bool fillSelection = false)
+    {
+        this.editorSuspendedField = true;
+        if (this.cellEdit is not { } edit) return;
+
+        this.cellEdit = null;
+        this.editor.EndEdit();
+        this.ResetFormulaReferencePicking();
+        this.ApplyCellUpdates(() => edit.Sheet.FinishCellEdit(edit, cancel, fillSelection));
+        if (cancel || fillSelection) this.Rebuild();
+        else edit.Sheet.GetCell(edit.Address)?.RefreshDisplay();
+        this.EditCompleted?.Invoke(edit.Sheet);
     }
 
     private bool adjustingRows;            // reentrancy guard for dynamic row growth/trim
@@ -307,10 +318,14 @@ public partial class SpreadsheetGrid : UserControl
 
     public SpreadsheetGrid()
     {
-        // Inset by 2px so the opaque editor doesn't paint over the cell gridlines / selection border
-        // (it sits just inside the selection rectangle, like Excel's active cell).
-        this.editorHost = new Border { IsVisible = false, Child = this.editor, Margin = new Thickness(2) };
-        this.editor.SelectionFormatChanged += (_, e) => this.SelectionFormatChanged?.Invoke(this, e);
+        this.editorHost = new Border { IsVisible = false, Child = this.editor, ClipToBounds = true };
+        this.editor.SelectionFormatChanged += (_, e) =>
+        {
+            this.RefreshFormulaReferenceOutline();
+            this.SelectionFormatChanged?.Invoke(this, e);
+        };
+        this.editor.ContentEdited += this.ScheduleEditedRowFit;
+        this.editor.ContentEdited += _ => this.RefreshFormulaReferenceOutline();
 
         Grid root = new()
         {
@@ -348,6 +363,7 @@ public partial class SpreadsheetGrid : UserControl
         this.InitializeFillHandle();
         this.InitializeHeaderResize();
         this.InitializeChartDragging();
+        this.InitializeFormulaReferencePicking();
         this.cellScroller.Content = this.cells;
         this.cells.RenderTransform = this.scrollCompensation;
         this.InstallViewportLayer(this.viewportLayer, visible: true);
@@ -449,6 +465,7 @@ public partial class SpreadsheetGrid : UserControl
         this.wheelBurst = false;
         this.lastWheelInput = 0;
         this.CancelViewportPrefetch();
+        this.editedRowsToFit.Clear();
         this.waitingForViewportLayer = false;
         this.columnGrowthGeneration++;
         this.adjustingColumns = false;
@@ -537,8 +554,44 @@ public partial class SpreadsheetGrid : UserControl
         {
             if (this.editorSuspended && !this.ReadOnly)
             {
-                this.editorSuspended = false;
                 this.FocusCell();
+            }
+            else if (this.IsEditing && !this.ToggleFormulaPointMode())
+            {
+                this.FocusForSelection();
+            }
+            e.Handled = true;
+            return;
+        }
+
+        if (this.IsEditing && e.Key == Key.Escape)
+        {
+            this.FinishEdit(cancel: true);
+            this.FocusForSelection();
+            e.Handled = true;
+            return;
+        }
+
+        if (this.IsEditing && e.Key == Key.Enter && e.KeyModifiers == KeyModifiers.Control)
+        {
+            this.FinishEdit(fillSelection: !this.ReadOnly);
+            this.FocusForSelection();
+            e.Handled = true;
+            return;
+        }
+
+        if (e.Key == Key.F4 && e.KeyModifiers == KeyModifiers.None && this.TryCycleFormulaReference())
+        {
+            e.Handled = true;
+            return;
+        }
+
+        if (e.Key == Key.Enter && e.KeyModifiers == KeyModifiers.Alt && this.IsEditing)
+        {
+            if (!this.ReadOnly && this.editorHost.IsVisible)
+            {
+                this.ApplyCellUpdates(this.editor.InsertLineBreak);
+                this.Rebuild();
             }
             e.Handled = true;
             return;
@@ -561,6 +614,7 @@ public partial class SpreadsheetGrid : UserControl
         // While editing, let arrow keys move the caret in the editor; only Enter/Tab commit + move.
         if (arrow && !this.editorSuspended)
         {
+            e.Handled = this.TryMoveFormulaReference(dr, dc, shift);
             return;
         }
 
@@ -581,6 +635,7 @@ public partial class SpreadsheetGrid : UserControl
         e.Handled = true;
         if (row == current.Row && col == current.Column)
         {
+            if (!arrow && this.IsEditing) this.FocusForSelection();
             return;
         }
 
@@ -726,7 +781,7 @@ public partial class SpreadsheetGrid : UserControl
     }
 
     // Enters edit mode on a cell (shows + focuses the editor).
-    private void BeginEdit(CellAddress address)
+    private void BeginEdit(CellAddress address, Point click)
     {
         if (this.ReadOnly || this.sheet?.CanEdit(address) == false)
         {
@@ -734,9 +789,19 @@ public partial class SpreadsheetGrid : UserControl
             return;
         }
 
-        this.sheet?.Checkpoint(); // record the pre-edit state for undo
+        this.editorSuspended = true;
         this.CellActivated?.Invoke(address);
-        this.FocusCell(selectAll: true); // double-click to edit highlights the whole text
+        this.editorSuspended = false;
+        this.UpdateSelection();
+        CellEdit? edit = this.cellEdit;
+        Dispatcher.UIThread.Post(() =>
+        {
+            if (edit is null || !ReferenceEquals(edit, this.cellEdit)) return;
+            if (this.TranslatePoint(click, this.editor) is { } point)
+                this.editor.FocusAt(point);
+            else
+                this.editor.FocusEditor();
+        }, DispatcherPriority.Background);
     }
 
     // Typing on a selected cell starts editing, replacing its content with the typed text.
@@ -761,14 +826,18 @@ public partial class SpreadsheetGrid : UserControl
             return;
         }
 
-        this.sheet.Checkpoint();  // record the pre-edit state for undo
         this.editorSuspended = false;
+        cell = this.editingAddress is { } address ? this.sheet.GetCell(address) ?? cell : cell;
         cell.Text = e.Text;       // replace existing content with the typed character (Excel-style)
         this.UpdateSelection();   // shows + loads the editor with the new text
         // The editor has only just been made visible. Focusing at background priority lets its rich
         // text surface finish realization first; otherwise the grid keeps focus and only this initial
         // character is accepted.
-        Dispatcher.UIThread.Post(() => this.FocusEditor(), DispatcherPriority.Background);
+        CellEdit? edit = this.cellEdit;
+        Dispatcher.UIThread.Post(() =>
+        {
+            if (edit is not null && ReferenceEquals(edit, this.cellEdit)) this.FocusEditor();
+        }, DispatcherPriority.Background);
         e.Handled = true;
     }
 
@@ -803,6 +872,9 @@ public partial class SpreadsheetGrid : UserControl
             this.CancelChartRefresh();
             if (!ReferenceEquals(this.sheet, value))
             {
+                this.FinishEdit();
+                this.ResetFormulaReferencePicking();
+                this.editedRowsToFit.Clear();
                 if (this.sheet is { } outgoing) outgoing.ScrollPosition = this.SheetScrollPosition;
                 this.scrollingThumb = null;
                 this.wheelBurst = false;
@@ -960,9 +1032,7 @@ public partial class SpreadsheetGrid : UserControl
             }
             else
             {
-                double maxFont = this.sheet.Rows[r].Cells.Count == 0 ? CellViewModel.DefaultFontSize : this.sheet.Rows[r].Cells.Max(c => c.FontSize);
-                double minHeight = Math.Max(DefaultRowHeight, maxFont + 8) * this.zoom;
-                this.rowHeights[r] = this.MeasureWrappedRowHeight(r, minHeight);
+                this.rowHeights[r] = this.MeasureAutoRowHeight(r);
             }
             this.rowOffsets[r + 1] = this.rowOffsets[r] + this.rowHeights[r];
         }
@@ -2266,6 +2336,34 @@ public partial class SpreadsheetGrid : UserControl
     // Total horizontal padding (both sides) of a cell's text, matching the in-cell/overlay Margin.
     private const double CellTextPadding = 8;
 
+    private void ScheduleEditedRowFit(CellViewModel cell)
+    {
+        if (!cell.WrapText || this.editingAddress is not { Row: int row } ||
+            this.sheet is not { } sheet || row < 0 || row >= sheet.RowCount || sheet.Rows[row].Height is not null) return;
+
+        this.editedRowsToFit.Add(row);
+        if (this.editRowFitPending) return;
+
+        // Measure the edited rows together and rebuild only when a row's height changed.
+        this.editRowFitPending = true;
+        Dispatcher.UIThread.Post(() =>
+        {
+            this.editRowFitPending = false;
+            bool heightChanged = this.sheet is { } current && this.editedRowsToFit.Any(index =>
+                index < this.rowHeights.Length && index < current.RowCount && !current.Rows[index].IsHidden &&
+                current.Rows[index].Height is null && this.MeasureAutoRowHeight(index) != this.rowHeights[index]);
+            this.editedRowsToFit.Clear();
+            if (heightChanged) this.Rebuild();
+        }, DispatcherPriority.Background);
+    }
+
+    private double MeasureAutoRowHeight(int row)
+    {
+        AvaloniaList<CellViewModel> cells = this.sheet!.Rows[row].Cells;
+        double maxFont = cells.Count == 0 ? CellViewModel.DefaultFontSize : cells.Max(cell => cell.FontSize);
+        return this.MeasureWrappedRowHeight(row, Math.Max(DefaultRowHeight, maxFont + 8) * this.zoom);
+    }
+
     private double MeasureWrappedRowHeight(int row, double minimum)
     {
         double height = minimum;
@@ -2289,11 +2387,13 @@ public partial class SpreadsheetGrid : UserControl
             FontFamily family = this.CellFontFamily(cell.FontFamily);
             Typeface typeface = new(family, cell.Italic ? FontStyle.Italic : FontStyle.Normal,
                 cell.Bold ? FontWeight.Bold : FontWeight.Normal);
-            FormattedText formatted = new(cell.DisplayText, CultureInfo.CurrentCulture,
-                FlowDirection.LeftToRight, typeface, cell.FontSize * this.zoom, null);
-            if (cell.WrapText) formatted.MaxTextWidth = Math.Max(1, width);
+            using TextLayout layout = new(cell.DisplayText, typeface, cell.FontSize * this.zoom, null,
+                textWrapping: cell.WrapText ? TextWrapping.Wrap : TextWrapping.NoWrap,
+                maxWidth: cell.WrapText ? Math.Max(1, width) : double.PositiveInfinity);
             double underlinePadding = doubleUnderline ? Math.Ceiling(cell.FontSize * this.zoom * 0.12) : 0;
-            height = Math.Max(height, Math.Ceiling(formatted.Height + underlinePadding + 5));
+            // Leave room for the editor's top and bottom insets plus a little space below the text.
+            double verticalPadding = layout.TextLines.Count > 1 ? (2 * CellEditorInset) + 4 : 5;
+            height = Math.Max(height, Math.Ceiling(layout.Height + underlinePadding + verticalPadding));
         }
 
         return Math.Min(height, 546 * this.zoom);
@@ -2384,7 +2484,7 @@ public partial class SpreadsheetGrid : UserControl
     {
         TextBlock text = new()
         {
-            VerticalAlignment = VerticalAlignment.Center,
+            VerticalAlignment = cell.VerticalAlignment,
             Margin = new Thickness(4, 2),
             TextTrimming = TextTrimming.CharacterEllipsis,
             FontSize = cell.FontSize * this.zoom,
@@ -2398,9 +2498,10 @@ public partial class SpreadsheetGrid : UserControl
             text.FontFamily = this.CellFontFamily(cell.FontFamily);
         }
         RenderInlines(text, cell, this.FindCellValueRule(row, startColumn, cell));
-        this.calculatedCellRefreshes.Add((cell, text, () => RenderInlines(text, cell, this.FindCellValueRule(row, startColumn, cell))));
-        this.PlaceSheetControl(text, row, startColumn, 1, span);
-        return text;
+        Panel overlay = new() { Children = { text }, IsHitTestVisible = false };
+        this.calculatedCellRefreshes.Add((cell, overlay, () => RenderInlines(text, cell, this.FindCellValueRule(row, startColumn, cell))));
+        this.PlaceSheetControl(overlay, row, startColumn, 1, span);
+        return overlay;
     }
 
     private Control BuildCell(CellViewModel cell, int row, int column, int rowSpan, int columnSpan, bool spilling = false, bool omitRightBorder = false)
@@ -2408,7 +2509,7 @@ public partial class SpreadsheetGrid : UserControl
         if (this.ReuseCell(cell, row, column, rowSpan, columnSpan, spilling, omitRightBorder) is { } reused) return reused;
         TextBlock text = new()
         {
-            VerticalAlignment = cell.Appearance?.VerticalAlignment ?? VerticalAlignment.Center,
+            VerticalAlignment = cell.VerticalAlignment,
             Name = "CellText", Tag = new CellAddress(row, column),
             // Excel's wrapped rows are sized for the text lines themselves. Extra vertical margins
             // can leave too little height for the final line, which TextBlock then drops entirely.
@@ -2709,16 +2810,16 @@ public partial class SpreadsheetGrid : UserControl
         return border;
     }
 
-    private void PlaceSheetControl(Control control, int row, int column, int rowSpan, int columnSpan)
+    private void PlaceSheetControl(Control control, int row, int column, int rowSpan, int columnSpan, double inset = 0)
     {
         int lastRow = Math.Clamp(row + Math.Max(1, rowSpan), 0, this.rowOffsets.Length - 1);
         int lastColumn = Math.Clamp(column + Math.Max(1, columnSpan), 0, this.columnOffsets.Length - 1);
         double left = this.OffsetToColumn(column);
         double top = this.OffsetToRow(row);
-        Canvas.SetLeft(control, left);
-        Canvas.SetTop(control, top);
-        control.Width = Math.Max(0, this.OffsetToColumn(lastColumn) - left);
-        control.Height = Math.Max(0, this.OffsetToRow(lastRow) - top);
+        Canvas.SetLeft(control, left + inset);
+        Canvas.SetTop(control, top + inset);
+        control.Width = Math.Max(0, this.OffsetToColumn(lastColumn) - left - 2 * inset);
+        control.Height = Math.Max(0, this.OffsetToRow(lastRow) - top - 2 * inset);
     }
 
     private SheetCellValueRule? FindCellValueRule(int row, int column, CellViewModel cell)
@@ -2995,17 +3096,18 @@ public partial class SpreadsheetGrid : UserControl
         this.selection.IsVisible = true;
         this.UpdateFillHandle(new CellRange(selRow, selCol, selRowSpan, selColSpan), editing);
 
-        // Position the shared editor over the anchor cell and load that cell's content.
-        this.PlaceSheetControl(this.editorHost, row, col, rowSpan, colSpan);
+        // Keep the opaque editor inside the cell outline so it cannot cover adjacent gridlines.
+        this.PlaceSheetControl(this.editorHost, row, col, rowSpan, colSpan, inset: CellEditorInset);
         CellViewModel? cell = this.sheet.GetCell(new CellAddress(row, col));
         // Opaque background (explicit fill or sheet surface) covers the display text beneath the editor.
         this.editorHost.Background = cell?.Background ?? this.sheetSurface;
         if (cell is not null && editing)
         {
-            this.editor.Load(cell);
+            this.editor.Synchronize(cell);
         }
         // Hidden while the formula bar holds the cursor, so the cell shows its read-only text instead.
         this.editorHost.IsVisible = editing;
+        this.RefreshFormulaReferenceOutline();
     }
 
     // Hides the in-cell editor and hands the cursor to the formula bar (only one caret at a time).
@@ -3034,7 +3136,24 @@ public partial class SpreadsheetGrid : UserControl
         this.UpdateSelection(); // shows + loads the editor
         // Focus on a later dispatcher pass: a freshly-shown Pro editor isn't realized yet this cycle,
         // so focusing it synchronously silently fails (the "double-click does nothing, triple works" bug).
-        Dispatcher.UIThread.Post(() => this.FocusEditor(selectAll), DispatcherPriority.Background);
+        CellEdit? edit = this.cellEdit;
+        Dispatcher.UIThread.Post(() =>
+        {
+            if (edit is not null && ReferenceEquals(edit, this.cellEdit)) this.FocusEditor(selectAll);
+        }, DispatcherPriority.Background);
+    }
+
+    internal void MoveAfterEntry(int rowDelta, int columnDelta)
+    {
+        if (this.sheet is not { } sheet) return;
+        CellAddress active = sheet.ActiveCell;
+        int row = active.Row + rowDelta;
+        int column = active.Column + columnDelta;
+        while (row >= 0 && row < sheet.RowCount && sheet.Rows[row].IsHidden && rowDelta != 0) row += rowDelta;
+        while (column >= 0 && column < sheet.ColumnCount && sheet.Columns[column].IsHidden && columnDelta != 0) column += columnDelta;
+        CellAddress target = new(row, column);
+        if (sheet.IsValid(target) && target != active) this.SelectCell(target);
+        else this.FocusForSelection();
     }
 
     // ----- Toolbar formatting -----
@@ -3178,6 +3297,7 @@ public partial class SpreadsheetGrid : UserControl
         {
             return;
         }
+        this.SuspendEditor();
         this.sheet.InsertRows(row, count);
         this.Rebuild();
         this.SelectCell(new CellAddress(row, 0));
@@ -3189,6 +3309,7 @@ public partial class SpreadsheetGrid : UserControl
         {
             return;
         }
+        this.SuspendEditor();
         this.sheet.DeleteRows(row, count);
         this.Rebuild();
         this.SelectCell(new CellAddress(Math.Min(row, this.sheet.RowCount - 1), 0));
@@ -3334,6 +3455,7 @@ public partial class SpreadsheetGrid : UserControl
         {
             return;
         }
+        this.SuspendEditor();
         this.ApplyCellUpdates(() => this.sheet.SortRows(column, headerRow, descending));
         this.Rebuild();
         this.SelectCell(this.sheet.ActiveCell);

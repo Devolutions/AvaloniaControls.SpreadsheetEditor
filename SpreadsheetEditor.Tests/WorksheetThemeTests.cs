@@ -93,7 +93,7 @@ public sealed class WorksheetThemeTests
             TextBlock retained = CellText(grid, 2, 1);
             CellEditor input = grid.GetVisualDescendants().OfType<CellEditor>().Single();
             input.Load(editor.ViewModel.Rows[0].Cells[0]);
-            RichTextEditor? rich = input.Child as RichTextEditor;
+            RichTextEditor? rich = input.GetVisualDescendants().OfType<RichTextEditor>().SingleOrDefault();
             FlowDocument? document = rich?.Document;
             if (document is not null)
             {
