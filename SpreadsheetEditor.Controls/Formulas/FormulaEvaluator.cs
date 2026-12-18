@@ -18,6 +18,7 @@ internal sealed class FormulaRuntimeException(string error) : Exception(error)
 public sealed class FormulaEvaluator(Func<string?, CellAddress, CellValue> resolveCell, Func<string, FormulaNode?>? resolveName = null)
 {
     private readonly HashSet<string> namesVisiting = new(StringComparer.OrdinalIgnoreCase);
+    internal CellAddress? CurrentCell { get; init; }
 
     public CellValue Eval(FormulaNode node)
     {

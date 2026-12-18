@@ -11,9 +11,18 @@ public static class FormulaFunctions
 {
     private delegate CellValue Fn(FormulaEvaluator ev, IReadOnlyList<FormulaNode> args);
 
+    private static CellValue ReferenceCoordinate(FormulaEvaluator evaluator, IReadOnlyList<FormulaNode> args, bool row)
+    {
+        var address = args.Count == 0 ? evaluator.CurrentCell :
+            args[0] is CellNode cell ? cell.Address : null;
+        return address is { } value ? CellValue.FromNumber((row ? value.Row : value.Column) + 1) : Err(FormulaErrors.Value);
+    }
+
     private static readonly Dictionary<string, Fn> Functions = new(StringComparer.OrdinalIgnoreCase)
     {
         ["SUM"] = static (ev, a) => CellValue.FromNumber(ev.CollectNumbers(a).Sum()),
+        ["ROW"] = static (ev, a) => ReferenceCoordinate(ev, a, row: true),
+        ["COLUMN"] = static (ev, a) => ReferenceCoordinate(ev, a, row: false),
         ["AVERAGE"] = static (ev, a) =>
         {
             List<double> n = ev.CollectNumbers(a);

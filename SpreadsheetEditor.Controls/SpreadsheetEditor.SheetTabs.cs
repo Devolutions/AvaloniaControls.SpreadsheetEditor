@@ -57,7 +57,7 @@ public partial class SpreadsheetEditor
         SpreadsheetViewModel selected = this.pendingSheetActivationIndex is { } index
             ? visibleSheets.FirstOrDefault(sheet => this.stagedSheetIndexes.TryGetValue(sheet, out int stagedIndex) && stagedIndex == index) ?? this.vm
             : this.vm;
-        bool canDelete = !this.IsReadOnly && visibleSheets.Length > 1;
+        bool canDelete = this.CanChangeWorkbookStructure && visibleSheets.Length > 1;
         bool dark = this.ActualThemeVariant == ThemeVariant.Dark;
         for (int i = 0; i < visibleSheets.Length; i++)
         {
@@ -90,7 +90,7 @@ public partial class SpreadsheetEditor
                 : this.loadingSheets.Contains(sheet) ? Get(S.WorksheetLoadTip) : null;
             ToolTip.SetTip(tab, tip);
             MenuFlyout menu = (MenuFlyout)tab.ContextFlyout!;
-            ((MenuItem)menu.Items[0]!).IsEnabled = !this.IsReadOnly;
+            ((MenuItem)menu.Items[0]!).IsEnabled = this.CanChangeWorkbookStructure;
             ((MenuItem)menu.Items[1]!).IsEnabled = canDelete;
         }
 
@@ -137,7 +137,7 @@ public partial class SpreadsheetEditor
 
     private void BeginRenameTab(Button tab)
     {
-        if (this.IsReadOnly || tab.Content is not TextBlock label) return;
+        if (!this.CanChangeWorkbookStructure || tab.Content is not TextBlock label) return;
 
         TextBox box = new()
         {

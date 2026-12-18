@@ -295,7 +295,11 @@ public partial class SpreadsheetGrid
             }
             this.ShowViewportOffset(presented.Offset, offset);
         }
-        else this.SyncHeaderOffset(offset);
+        else
+        {
+            this.SyncHeaderOffset(offset);
+            this.UpdateFrozenPanes(offset);
+        }
         this.ScheduleViewportRender();
         // On busy input queues background jobs can wait indefinitely. Let one bounded slice
         // through after a frame interval, then give input priority again for the next slice.
@@ -313,6 +317,7 @@ public partial class SpreadsheetGrid
         this.scrollCompensation.X = requested.X - displayed.X;
         this.scrollCompensation.Y = requested.Y - displayed.Y;
         this.SyncHeaderOffset(displayed);
+        this.UpdateFrozenPanes(displayed);
     }
 
     private void CancelDraftViewport()

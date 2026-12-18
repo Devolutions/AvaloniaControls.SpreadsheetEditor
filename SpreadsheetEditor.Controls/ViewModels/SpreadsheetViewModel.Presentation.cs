@@ -52,6 +52,12 @@ public partial class SpreadsheetViewModel
     public bool IsProtected { get; private set; }
     public IReadOnlyList<SheetOutlineGroup> RowGroups { get; set; } = Array.Empty<SheetOutlineGroup>();
     public IReadOnlyList<SheetOutlineGroup> ColumnGroups { get; set; } = Array.Empty<SheetOutlineGroup>();
+    public bool ShowGridLines { get; set; } = true;
+    public int FrozenRows { get; set; }
+    public int FrozenColumns { get; set; }
+    public IReadOnlyList<CellAddress> PivotHeaders { get; set; } = Array.Empty<CellAddress>();
+    internal IReadOnlyList<int> LegacyFilteredColumns { get; set; } = Array.Empty<int>();
+    public IReadOnlyList<SheetShape> Shapes { get; set; } = Array.Empty<SheetShape>();
 
     public bool CanEdit(CellAddress address) => !this.IsProtected || this.GetCell(address)?.Appearance?.Locked == false;
 
@@ -74,6 +80,19 @@ public partial class SpreadsheetViewModel
             if (hidden) this.sourceHiddenRows.Add(this.Rows[r]); else this.sourceHiddenRows.Remove(this.Rows[r]);
         }
         this.ApplyColumnFilters();
+        this.NotifyMetadataChanged();
+    }
+
+    public void ToggleColumnGroup(SheetOutlineGroup group)
+    {
+        this.ColumnGroups = this.ColumnGroups.Select(g => g == group ? g with { Collapsed = !g.Collapsed } : g).ToArray();
+        for (int c = group.Start; c < Math.Min(this.ColumnCount, group.Start + group.Count); c++)
+        {
+            bool hidden = this.ColumnGroups.Any(g => g.Collapsed && c >= g.Start && c < g.Start + g.Count);
+            this.Columns[c].IsHidden = hidden;
+            if (hidden) this.sourceHiddenColumns.Add(c);
+            else this.sourceHiddenColumns.Remove(c);
+        }
         this.NotifyMetadataChanged();
     }
 }

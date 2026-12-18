@@ -11,4 +11,9 @@ public readonly record struct CellRun(
     bool Underline,
     Color? Foreground,
     Color? Background,
-    bool Strikethrough = false);
+    bool Strikethrough = false)
+{
+    public string? FontFamily { get; init; }
+    public double? FontSize { get; init; }
+    public string? Script { get; init; }
+}

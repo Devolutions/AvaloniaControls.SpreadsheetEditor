@@ -71,6 +71,8 @@ public sealed class PresentationTests
     [InlineData(1234.5, "#,##0.00 [$€-40C]", "1,234.50 €")]
     [InlineData(-42.5, "#,##0.00;[Red]-#,##0.00", "-42.50")]
     [InlineData(123456789, "0.00E+00", "1.23E+08")]
+    [InlineData(0, "0.00E+00", "0.00E+00")]
+    [InlineData(0, "0;[Red]0;[Blue]0.0E+0", "0.0E+0")]
     [InlineData(0.375, "# ?/?", " 3/8")]
     [InlineData(42, "00000", "00042")]
     [InlineData(5145551234, "(###) ###-####", "(514) 555-1234")]

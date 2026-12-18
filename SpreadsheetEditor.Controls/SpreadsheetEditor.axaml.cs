@@ -350,7 +350,7 @@ public partial class SpreadsheetEditor : UserControl
         {
             control.IsEnabled = !readOnly;
         }
-        this.AddSheetButton.IsEnabled = !this.IsReadOnly;
+        this.AddSheetButton.IsEnabled = this.CanChangeWorkbookStructure;
         this.RefreshUndoButtons();
         if (this.formulaBar is not null)
         {
@@ -372,6 +372,7 @@ public partial class SpreadsheetEditor : UserControl
     {
         this.ResetSheetTabScroll();
         this.CancelWorkbookLoad();
+        this.SetXlsSource(null);
         this.DetachActiveCell();
         this.vm = new SpreadsheetViewModel { Name = Get(S.Sheet) + "1" };
         this.vm.Initialize(rows, columns);
@@ -592,6 +593,7 @@ public partial class SpreadsheetEditor : UserControl
         AutoFilterRange = sheet.AutoFilterRange,
         Tables = sheet.Tables.ToArray(),
         ColumnFilters = sheet.ColumnFilterSnapshot(),
+        LegacyFilteredColumns = sheet.LegacyFilteredColumns,
         HiddenRows = sheet.Rows.Select((row, index) => (row, index))
             .Where(static item => item.row.IsHidden).Select(static item => item.index).ToArray(),
         TabColor = sheet.TabColor,
@@ -599,6 +601,11 @@ public partial class SpreadsheetEditor : UserControl
         HiddenColumns = sheet.HiddenColumnSnapshot(),
         RowGroups = sheet.RowGroups,
         ColumnGroups = sheet.ColumnGroups,
+        ShowGridLines = sheet.ShowGridLines,
+        FrozenRows = sheet.FrozenRows,
+        FrozenColumns = sheet.FrozenColumns,
+        PivotHeaders = sheet.PivotHeaders,
+        Shapes = sheet.Shapes,
         ProtectionXml = sheet.ProtectionXml,
     };
 
@@ -612,6 +619,7 @@ public partial class SpreadsheetEditor : UserControl
     public void LoadWorkbook(IReadOnlyList<(string Name, SheetData Data)> sheets)
     {
         this.CancelWorkbookLoad();
+        this.SetXlsSource(null);
         if (sheets.Count == 0)
         {
             this.NewSheet(this.InitialRowCount, this.InitialColumnCount);
@@ -705,6 +713,7 @@ public partial class SpreadsheetEditor : UserControl
 
     private void LoadStagedWorkbook(IReadOnlyList<SpreadsheetViewModel> staged, int firstSheetIndex)
     {
+        this.SetXlsSource(null);
         this.ResetSheetTabScroll();
         this.DetachActiveCell();
         this.sheets.Clear();
@@ -1323,6 +1332,7 @@ public partial class SpreadsheetEditor : UserControl
 
     private void CancelWorkbookLoad()
     {
+        this.CancelPendingXlsLoad();
         this.CompleteFormulaBarEdit();
         this.Grid.SuspendEditor();
         this.CancelWorkbookCalculation(clearPending: true);
@@ -1564,7 +1574,7 @@ public partial class SpreadsheetEditor : UserControl
     // Adds a new blank sheet at the end and switches to it.
     public void AddSheet()
     {
-        if (this.IsReadOnly)
+        if (!this.CanChangeWorkbookStructure)
         {
             return;
         }
@@ -1596,6 +1606,12 @@ public partial class SpreadsheetEditor : UserControl
         vm.ProtectionXml = sheet.ProtectionXml;
         vm.RowGroups = sheet.RowGroups;
         vm.ColumnGroups = sheet.ColumnGroups;
+        vm.ShowGridLines = sheet.ShowGridLines;
+        vm.FrozenRows = sheet.FrozenRows;
+        vm.FrozenColumns = sheet.FrozenColumns;
+        vm.PivotHeaders = sheet.PivotHeaders;
+        vm.LegacyFilteredColumns = sheet.LegacyFilteredColumns;
+        vm.Shapes = sheet.Shapes;
         vm.SetColumnWidths(sheet.ColumnWidths);
 
         for (int i = 0; i < vm.Rows.Count && i < sheet.RowHeights.Count; i++)
@@ -1632,6 +1648,7 @@ public partial class SpreadsheetEditor : UserControl
 
         MenuItem chart = new() { Header = Get(S.InsertChartMenu) };
         chart.Click += async (_, _) => await this.ShowChartBuilderAsync();
+        menu.Opening += (_, _) => chart.IsEnabled = !this.HasXlsSource && !this.IsActiveSheetReadOnly;
         menu.Items.Add(chart);
 
         MenuItem print = new() { Header = Get(S.PrintMenu) };
@@ -2229,7 +2246,7 @@ public partial class SpreadsheetEditor : UserControl
     // Opens the chart builder and inserts the chart the user configures.
     private async Task ShowChartBuilderAsync()
     {
-        if (this.IsActiveSheetReadOnly || TopLevel.GetTopLevel(this) is not Window owner)
+        if (this.HasXlsSource || this.IsActiveSheetReadOnly || TopLevel.GetTopLevel(this) is not Window owner)
         {
             return;
         }
@@ -2546,7 +2563,7 @@ public partial class SpreadsheetEditor : UserControl
 
     private void RenameSheet(SpreadsheetViewModel sheet, string name)
     {
-        if (this.IsReadOnly)
+        if (!this.CanChangeWorkbookStructure)
         {
             return;
         }
@@ -2574,7 +2591,7 @@ public partial class SpreadsheetEditor : UserControl
     }
 
     private bool CanDeleteSheet(SpreadsheetViewModel sheet) =>
-        !this.IsReadOnly && this.sheets.Contains(sheet) && this.sheets.Count > 1 &&
+        this.CanChangeWorkbookStructure && this.sheets.Contains(sheet) && this.sheets.Count > 1 &&
         (sheet.Visibility != "visible" || this.sheets.Count(candidate => candidate.Visibility == "visible") > 1);
 
     private void DeleteSheet(SpreadsheetViewModel sheet)

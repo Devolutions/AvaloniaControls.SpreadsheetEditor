@@ -55,6 +55,7 @@ public partial class SpreadsheetGrid : UserControl
 
     // Mutable per-grid brushes update retained cells without changing document colours or rebuilding the grid.
     private readonly SolidColorBrush sheetGridLine = new(Color.FromArgb(0x30, 0, 0, 0));
+    private IBrush CellGridLine => this.sheet?.ShowGridLines == false ? Brushes.Transparent : this.sheetGridLine;
     private readonly SolidColorBrush sheetSurface = new(Colors.White);
     private readonly SolidColorBrush cellText = new(Color.FromRgb(0x20, 0x20, 0x20));
     private readonly SolidColorBrush linkText = new(Color.FromRgb(0x05, 0x63, 0xC1));
@@ -273,6 +274,8 @@ public partial class SpreadsheetGrid : UserControl
     public bool IsEditing => !this.editorSuspended;
 
     // When true, the grid blocks all content mutation (editing, typing, paste/cut/clear, formatting).
+    internal bool AllowStructuralEdits { get; set; } = true;
+
     public bool ReadOnly
     {
         get => this.readOnly || this.sheet?.CanEdit(this.SelectionRange) == false;
@@ -426,6 +429,7 @@ public partial class SpreadsheetGrid : UserControl
         root.Children.Add(this.columnHeaderScroller);
         root.Children.Add(this.rowHeaderScroller);
         root.Children.Add(this.cellScroller);
+        this.InstallFrozenPanes(root);
         this.Content = root;
 
         // Crisper text and edges (esp. for small, zoomed-out cells) and high-quality scaling for any
@@ -999,6 +1003,7 @@ public partial class SpreadsheetGrid : UserControl
             this.rowHeaders.Height = 0;
             this.cells.Width = 0;
             this.cells.Height = 0;
+            this.UpdateFrozenPanes(default);
             return;
         }
 
@@ -1048,6 +1053,7 @@ public partial class SpreadsheetGrid : UserControl
         this.BuildImages(rows, cols);
         this.RefreshCharts();
         this.RenderViewport(force: true);
+        this.UpdateFrozenPanes(this.presentedViewportLayer?.Offset ?? this.cellScroller.Offset);
 
         // The first rebuild can happen before layout gives the ScrollViewer a viewport. Refresh once
         // after layout so the initial materialized window exactly fits the visible area.
@@ -1264,7 +1270,7 @@ public partial class SpreadsheetGrid : UserControl
             if (retainedColumns.Contains(column)) continue;
             Border header = this.HeaderCell(CellAddress.ColumnToLetters(column));
             int selectedColumn = column;
-            header.ContextFlyout = LazyMenu(() => this.BuildColumnMenu(selectedColumn));
+            header.ContextFlyout = this.AllowStructuralEdits ? LazyMenu(() => this.BuildColumnMenu(selectedColumn)) : null;
             header.PointerPressed += (_, e) =>
             {
                 if (e.GetCurrentPoint(header).Properties.IsRightButtonPressed)
@@ -1273,6 +1279,7 @@ public partial class SpreadsheetGrid : UserControl
                 }
             };
             this.PlaceColumnHeader(header, column);
+            this.AddOutlineButton(header, column, isColumn: true);
             columnControls.Children.Add(header);
             columnControls.Children.Add(this.ColumnResizeHandle(column));
         }
@@ -1329,7 +1336,7 @@ public partial class SpreadsheetGrid : UserControl
             {
                 Border header = this.HeaderCell((row + 1).ToString());
                 int selectedRow = row;
-                header.ContextFlyout = LazyMenu(() => this.BuildRowMenu(selectedRow));
+                header.ContextFlyout = this.AllowStructuralEdits ? LazyMenu(() => this.BuildRowMenu(selectedRow)) : null;
                 header.PointerPressed += (_, e) =>
                 {
                     if (e.GetCurrentPoint(header).Properties.IsRightButtonPressed)
@@ -1338,7 +1345,7 @@ public partial class SpreadsheetGrid : UserControl
                     }
                 };
                 this.PlaceRowHeader(header, row);
-                this.AddRowOutlineButton(header, row);
+                this.AddOutlineButton(header, row, isColumn: false);
                 rowControls.Children.Add(header);
                 rowControls.Children.Add(this.RowResizeHandle(row));
             }
@@ -1488,7 +1495,7 @@ public partial class SpreadsheetGrid : UserControl
     // column widths/row heights to the anchor cell, plus the picture's in-cell pixel offset.
     private void BuildImages(int rows, int cols)
     {
-        if (this.sheet is null || this.sheet.Images.Count == 0)
+        if (this.sheet is null)
         {
             return;
         }
@@ -1526,6 +1533,32 @@ public partial class SpreadsheetGrid : UserControl
             };
             Canvas.SetLeft(control, left);
             Canvas.SetTop(control, top);
+            this.imageOverlay.Children.Add(control);
+        }
+
+        foreach (SheetShape shape in this.sheet.Shapes)
+        {
+            Border control = new()
+            {
+                Width = shape.Width * this.zoom,
+                Height = shape.Height * this.zoom,
+                Background = shape.Fill is { } fill ? this.CellBrush(fill) : Brushes.Transparent,
+                BorderBrush = shape.Border is { } border ? this.CellBrush(border) : null,
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(4),
+                ClipToBounds = true,
+                Child = new TextBlock
+                {
+                    Text = shape.Text,
+                    TextWrapping = TextWrapping.Wrap,
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Foreground = shape.TextColor is { } ink ? this.CellBrush(ink) :
+                        shape.Fill is { } color && 0.2126 * color.R + 0.7152 * color.G + 0.0722 * color.B < 150
+                            ? Brushes.White : Brushes.Black,
+                },
+            };
+            Canvas.SetLeft(control, this.OffsetToColumn(shape.Column) + shape.OffsetX * this.zoom);
+            Canvas.SetTop(control, this.OffsetToRow(shape.Row) + shape.OffsetY * this.zoom);
             this.imageOverlay.Children.Add(control);
         }
     }
@@ -1696,6 +1729,7 @@ public partial class SpreadsheetGrid : UserControl
 
         List<string> cats = data.Categories;
         List<ChartSeriesData> ser = data.Series;
+        bool canEditChart = !this.ReadOnly && this.AllowStructuralEdits;
         // Reposition an existing chart without recreating its axes/series or losing focus.
         var existing = this.chartCards.FirstOrDefault(entry => ReferenceEquals(entry.Card.Tag, chart));
         if (existing.Card is not null && unchanged)
@@ -1705,8 +1739,9 @@ public partial class SpreadsheetGrid : UserControl
             existing.Card.Width = existing.Chart.Width = width;
             existing.Card.Height = existing.Chart.Height = height;
             existing.Card.RenderTransform = new ScaleTransform(z, z);
-            existing.Settings.IsEnabled = !this.ReadOnly;
-            existing.Grip.IsVisible = !this.ReadOnly;
+            existing.Settings.IsEnabled = canEditChart;
+            existing.Settings.IsVisible = this.AllowStructuralEdits;
+            existing.Grip.IsVisible = canEditChart;
             return;
         }
 
@@ -1719,7 +1754,8 @@ public partial class SpreadsheetGrid : UserControl
         {
             Tag = chart,
             Name = "EditChartButton",
-            IsEnabled = !this.ReadOnly,
+            IsEnabled = canEditChart,
+            IsVisible = this.AllowStructuralEdits,
             Content = new PathIcon
             {
                 Data = Geometry.Parse("M19.14 12.94c.04-.31.06-.63.06-.94s-.02-.63-.07-.94l2.03-1.58c.18-.14.23-.41.12-.61l-1.92-3.32c-.12-.21-.37-.28-.59-.21l-2.39.96c-.5-.38-1.03-.7-1.62-.94l-.36-2.54c-.04-.24-.24-.42-.48-.42h-3.84c-.24 0-.44.18-.47.42l-.36 2.54c-.59.24-1.13.57-1.62.94l-2.39-.96c-.22-.08-.47 0-.59.21L2.74 8.88c-.12.21-.08.47.12.61l2.03 1.58c-.05.31-.09.65-.09.94s.02.63.07.94l-2.03 1.58c-.18.14-.23.41-.12.61l1.92 3.32c.12.21.37.28.59.21l2.39-.96c.5.38 1.03.7 1.62.94l.36 2.54c.04.24.24.42.48.42h3.84c.24 0 .44-.18.47-.42l.36-2.54c.59-.24 1.13-.56 1.62-.94l2.39.96c.22.08.47 0 .59-.21l1.92-3.32c.12-.21.07-.47-.12-.61ZM12 15.6a3.6 3.6 0 1 1 0-7.2 3.6 3.6 0 0 1 0 7.2Z"),
@@ -1749,7 +1785,7 @@ public partial class SpreadsheetGrid : UserControl
         ToolTip.SetTip(settings, Get(S.EditChart));
         settings.Click += (_, _) =>
         {
-            if (!this.ReadOnly && settings.Tag is SheetChart current && this.sheet?.Charts.Contains(current) == true)
+            if (!this.ReadOnly && this.AllowStructuralEdits && settings.Tag is SheetChart current && this.sheet?.Charts.Contains(current) == true)
                 this.ChartEditRequested?.Invoke(current);
         };
 
@@ -1766,7 +1802,7 @@ public partial class SpreadsheetGrid : UserControl
             Child = content,
             Width = width,
             Height = height,
-            Cursor = new Cursor(StandardCursorType.SizeAll),
+            Cursor = this.AllowStructuralEdits ? new Cursor(StandardCursorType.SizeAll) : null,
             // Scale the whole (logical-size) card by the zoom factor, anchored at its top-left so it
             // stays put — the chart scales uniformly as a fixed object rather than re-laying-out.
             RenderTransform = new ScaleTransform(z, z),
@@ -1779,7 +1815,7 @@ public partial class SpreadsheetGrid : UserControl
         card.Name = "ChartCard";
         card.PointerPressed += (_, e) =>
         {
-            if (!IsWithin(e.Source as Visual, settings) && card.Tag is SheetChart current)
+            if (this.AllowStructuralEdits && !IsWithin(e.Source as Visual, settings) && card.Tag is SheetChart current)
                 this.BeginChartDrag(e, current, card, control, resize: false);
         };
 
@@ -1792,12 +1828,12 @@ public partial class SpreadsheetGrid : UserControl
         MenuFlyout menu = new();
         menu.Items.Add(deleteItem);
         this.ConfigureReadOnlyMenu(menu);
-        card.ContextFlyout = menu;
+        card.ContextFlyout = this.AllowStructuralEdits ? menu : null;
 
         // Resize grip (bottom-right corner): grab and drag to resize like an image.
         Border grip = new()
         {
-            IsVisible = !this.ReadOnly,
+            IsVisible = canEditChart,
             Width = 14,
             Height = 14,
             HorizontalAlignment = HorizontalAlignment.Right,
@@ -2022,7 +2058,7 @@ public partial class SpreadsheetGrid : UserControl
             List<double> values = spec.Ranges.Any(RangeHasData)
                 ? spec.Ranges.SelectMany(range => EnumerateRange(rows, columns, range)).Select(a => ParseNumber(Display(a)) ?? double.NaN).ToList()
                 : spec.CachedValues?.ToList() ?? new List<double>();
-            series.Add(new ChartSeriesData(spec.Title, values) { Kind = spec.Kind, SecondaryAxis = spec.SecondaryAxis, Color = spec.Color });
+            series.Add(new ChartSeriesData(spec.Title, values) { Kind = spec.Kind, SecondaryAxis = spec.SecondaryAxis, Color = spec.Color, Marker = spec.Marker });
         }
 
         int maxLen = series.Count == 0 ? 0 : series.Max(s => s.Values.Count);
@@ -2192,7 +2228,7 @@ public partial class SpreadsheetGrid : UserControl
             Width = 6,
             Height = ColumnHeaderHeight * this.zoom,
             Cursor = new Cursor(StandardCursorType.SizeWestEast),
-            ContextFlyout = LazyMenu(() => this.BuildColumnMenu(column)),
+            ContextFlyout = this.AllowStructuralEdits ? LazyMenu(() => this.BuildColumnMenu(column)) : null,
         };
         Canvas.SetLeft(handle, this.OffsetToColumn(column + 1) - 3);
         Canvas.SetTop(handle, 0);
@@ -2223,7 +2259,7 @@ public partial class SpreadsheetGrid : UserControl
             Width = RowHeaderWidth * this.zoom,
             Height = 6,
             Cursor = new Cursor(StandardCursorType.SizeNorthSouth),
-            ContextFlyout = LazyMenu(() => this.BuildRowMenu(row)),
+            ContextFlyout = this.AllowStructuralEdits ? LazyMenu(() => this.BuildRowMenu(row)) : null,
         };
         Canvas.SetLeft(handle, 0);
         Canvas.SetTop(handle, this.OffsetToRow(row + 1) - 3);
@@ -2293,7 +2329,9 @@ public partial class SpreadsheetGrid : UserControl
     // (left→right, right→left, center→both).
     private (int Left, int Right) ComputeSpill(int row, int column, CellViewModel cell)
     {
-        if (this.sheet is null || cell.WrapText || cell.NumberFormat is not null || cell.Appearance is { ShrinkToFit: true } or { Rotation: not 0 } or { Indent: > 0 })
+        if (this.sheet is null || cell.WrapText ||
+            (cell.NumberFormat is { } format && format != "@" && !format.Equals("General", StringComparison.OrdinalIgnoreCase)) ||
+            cell.Appearance is { ShrinkToFit: true } or { Rotation: not 0 } or { Indent: > 0 } or { HorizontalMode: "fill" })
         {
             return (0, 0); // number-formatted (e.g. currency) cells don't spill — Excel shows ####
         }
@@ -2301,7 +2339,7 @@ public partial class SpreadsheetGrid : UserControl
         // ERROR values (#DIV/0!, #NAME?, …) stay put — Excel never overflows those into empty cells.
         string display = cell.DisplayText;
         if (string.IsNullOrWhiteSpace(display) ||
-            double.TryParse(display, NumberStyles.Any, CultureInfo.InvariantCulture, out _) ||
+            cell.NumericValue is not null ||
             IsErrorValue(display) ||
             this.FindDataBar(row, column) is not null)
         {
@@ -2309,6 +2347,16 @@ public partial class SpreadsheetGrid : UserControl
         }
 
         TextAlignment align = cell.TextAlignment;
+        if (cell.Appearance?.HorizontalMode == "centerAcross")
+        {
+            int span = 0;
+            for (int next = column + 1; next < this.sheet.ColumnCount &&
+                this.sheet.GetCell(new CellAddress(row, next)) is { Text.Length: 0, Appearance.HorizontalMode: "centerAcross" }; next++)
+            {
+                span++;
+            }
+            if (span > 0) return (0, span);
+        }
         int rightRun = align != TextAlignment.Right ? this.EmptyRun(row, column, +1) : 0;
         int leftRun = align != TextAlignment.Left ? this.EmptyRun(row, column, -1) : 0;
         if (rightRun == 0 && leftRun == 0)
@@ -2523,6 +2571,8 @@ public partial class SpreadsheetGrid : UserControl
             // Explicit run colours override the worksheet's Automatic foreground.
             Foreground = this.cellText,
         };
+        if (cell.Appearance?.HorizontalMode is "fill" or "distributed")
+            text.Tag = Math.Max(0, this.OffsetToColumn(column + columnSpan) - this.OffsetToColumn(column) - CellTextPadding);
         if (!string.IsNullOrWhiteSpace(cell.FontFamily))
         {
             text.FontFamily = this.CellFontFamily(cell.FontFamily);
@@ -2538,7 +2588,7 @@ public partial class SpreadsheetGrid : UserControl
                 if (measured > available && available > 0) text.FontSize *= Math.Max(0.05, available / measured) * 0.98;
                 text.TextTrimming = TextTrimming.None;
             }
-            if (appearance.Rotation is > 0 and < 255)
+            if (appearance.Rotation is >= -90 and < 255 and not 0)
             {
                 int angle = appearance.Rotation <= 90 ? -appearance.Rotation : appearance.Rotation - 90;
                 text.RenderTransform = new RotateTransform(angle);
@@ -2547,12 +2597,7 @@ public partial class SpreadsheetGrid : UserControl
                 text.VerticalAlignment = VerticalAlignment.Center;
             }
         }
-        // A spilling cell's text is drawn entirely by the overlay; keep the in-cell one empty so the
-        // two don't render on top of each other.
-        if (!spilling)
-        {
-            RenderInlines(text, cell, this.FindCellValueRule(row, column, cell));
-        }
+        SheetCellValueRule? conditional = this.FindCellValueRule(row, column, cell);
 
         // Conditional-formatting data bar: a proportional bar behind (or instead of) the value.
         SheetDataBar? dataBar = this.FindDataBar(row, column);
@@ -2561,16 +2606,58 @@ public partial class SpreadsheetGrid : UserControl
         {
             barGrid = new Grid();
             Border fill = new() { Background = this.DataBarBrush(db), Margin = new Thickness(1) };
-            Grid.SetColumn(fill, 0);
+            Grid.SetColumn(fill, db.RightToLeft ? 1 : 0);
             barGrid.Children.Add(fill);
-            SetBarFraction(barGrid, db, cell);
-            if (!db.ShowValue)
-            {
-                text.Inlines?.Clear(); // show only the bar (Excel "show bar only")
-            }
         }
 
         Control cellContent = barGrid is null ? text : Layered(barGrid, text);
+        TextBlock? icon = null;
+        if (this.HasConditionalIcon(row, column))
+        {
+            icon = new TextBlock
+            {
+                Margin = new Thickness(4, 0),
+                VerticalAlignment = VerticalAlignment.Center,
+                HorizontalAlignment = HorizontalAlignment.Left,
+                FontSize = 15 * this.zoom,
+                IsHitTestVisible = false,
+            };
+            cellContent = Layered(cellContent, icon);
+        }
+        void UpdateConditionalText(SheetCellValueRule? rule)
+        {
+            bool showBar = cell.NumericValue is not null &&
+                (rule?.StopIfTrue != true || dataBar?.Priority < rule.Priority);
+            if (barGrid is not null && dataBar is { } bar)
+            {
+                barGrid.IsVisible = showBar;
+                SetBarFraction(barGrid, bar, cell);
+            }
+            if (icon is not null)
+            {
+                icon.IsVisible = rule?.IconSet is not null && cell.NumericValue is not null;
+                if (icon.IsVisible && cell.NumericValue is { } value)
+                    SetConditionalIcon(icon, rule!, value);
+            }
+            // Spilling text is drawn by its own overlay.
+            if (spilling || showBar && dataBar is { ShowValue: false } || icon?.IsVisible == true && rule?.ShowValue == false)
+                text.Inlines?.Clear();
+            else RenderInlines(text, cell, rule);
+        }
+        UpdateConditionalText(conditional);
+        if (cell.Appearance is { AccountingUnderline: true } accounting && cell.Underline)
+        {
+            var lines = new StackPanel
+            {
+                IsHitTestVisible = false,
+                Margin = new Thickness(4, 0, 4, 1),
+                Spacing = this.zoom,
+                VerticalAlignment = VerticalAlignment.Bottom,
+            };
+            for (int n = 0; n < (accounting.DoubleUnderline ? 2 : 1); n++)
+                lines.Children.Add(new Border { Height = Math.Max(1, this.zoom), Background = cell.ForegroundColor is { } ink ? this.CellBrush(ink) : this.cellText });
+            cellContent = Layered(lines, cellContent);
+        }
         if (Formulas.NumberFormatter.AccountingPrefix(cell.NumberFormat) is { } accountingSymbol)
         {
             text.TextAlignment = TextAlignment.Right;
@@ -2590,7 +2677,8 @@ public partial class SpreadsheetGrid : UserControl
                 Bottom = borderSheet.GetCell(new CellAddress(row + rowSpan - 1, column))?.Appearance?.Bottom ?? decoration?.Bottom,
             };
         }
-        if (decoration is not null && (decoration.Fill is not null || decoration.Left is not null || decoration.Right is not null || decoration.Top is not null || decoration.Bottom is not null))
+        if (decoration is not null && (decoration.Fill is not null || decoration.Left is not null || decoration.Right is not null ||
+            decoration.Top is not null || decoration.Bottom is not null || decoration.DiagonalUp is not null || decoration.DiagonalDown is not null))
         {
             CellAppearance borderAppearance = decoration with
             {
@@ -2607,8 +2695,11 @@ public partial class SpreadsheetGrid : UserControl
                 });
         }
         Border? filterButton = null;
-        if (this.sheet?.FilterHeaderRange(row, column) is not null)
+        bool tableHeader = this.sheet?.FilterHeaderRange(row, column) is not null;
+        if (this.sheet is { } filterSheet && (tableHeader || filterSheet.PivotHeaders.Contains(new CellAddress(row, column))))
         {
+            bool canOpenMenu = tableHeader && this.AllowStructuralEdits;
+            bool filtered = tableHeader && (filterSheet.HasColumnFilter(column, row) || filterSheet.LegacyFilteredColumns.Contains(column));
             text.Margin = new Thickness(4, text.Margin.Top, 23 * this.zoom, text.Margin.Bottom);
             filterButton = new Border
             {
@@ -2619,11 +2710,11 @@ public partial class SpreadsheetGrid : UserControl
                 Margin = new Thickness(0, 0, 2 * this.zoom, 0),
                 HorizontalAlignment = HorizontalAlignment.Right,
                 VerticalAlignment = VerticalAlignment.Center,
-                Background = this.sheet.HasColumnFilter(column, row) ? this.filterHighlight : this.sheetSurface,
+                Background = filtered ? this.filterHighlight : this.sheetSurface,
                 BorderBrush = this.sheetGridLine,
                 BorderThickness = new Thickness(1),
-                Focusable = true,
-                Cursor = new Cursor(StandardCursorType.Hand),
+                Focusable = canOpenMenu,
+                Cursor = canOpenMenu ? new Cursor(StandardCursorType.Hand) : null,
                 Child = new TextBlock
                 {
                     Text = "▼",
@@ -2635,37 +2726,41 @@ public partial class SpreadsheetGrid : UserControl
                 },
             };
             Border button = filterButton;
-            MenuFlyout headerMenu = LazyMenu(() => this.BuildColumnMenu(column, row));
-            button.ContextFlyout = headerMenu;
-            button.PointerPressed += (_, e) =>
+            if (canOpenMenu)
             {
-                if (e.GetCurrentPoint(button).Properties.IsLeftButtonPressed)
+                MenuFlyout headerMenu = LazyMenu(() => this.BuildColumnMenu(column, row));
+                button.ContextFlyout = headerMenu;
+                button.PointerPressed += (_, e) =>
                 {
-                    headerMenu.ShowAt(button);
-                    e.Handled = true;
-                }
-            };
-            button.KeyDown += (_, e) =>
-            {
-                if (e.Key is Key.Enter or Key.Space or Key.Down)
+                    if (e.GetCurrentPoint(button).Properties.IsLeftButtonPressed)
+                    {
+                        headerMenu.ShowAt(button);
+                        e.Handled = true;
+                    }
+                };
+                button.KeyDown += (_, e) =>
                 {
-                    headerMenu.ShowAt(button);
-                    e.Handled = true;
-                }
-            };
-            ToolTip.SetTip(button, Format(S.SortOrFilter, cell.DisplayText));
+                    if (e.Key is Key.Enter or Key.Space or Key.Down)
+                    {
+                        headerMenu.ShowAt(button);
+                        e.Handled = true;
+                    }
+                };
+                ToolTip.SetTip(button, Format(S.SortOrFilter, cell.DisplayText));
+            }
+            else button.IsHitTestVisible = false;
             cellContent = Layered(cellContent, button);
         }
         Border border = new()
         {
             Tag = new CellAddress(row, column),
-            BorderBrush = this.sheetGridLine,
+            BorderBrush = this.CellGridLine,
             // A spilling cell drops the gridline between it and the empty neighbour it overflows into,
             // so the overlaid text reads as continuous. The cell keeps its own hit-testable box.
             BorderThickness = new Thickness(0, 0, omitRightBorder ? 0 : 1, 1),
-            Background = this.FindCellValueRule(row, column, cell)?.Background is { } conditionalBackground ? new SolidColorBrush(conditionalBackground) : cell.Background ?? Brushes.Transparent,
+            Background = conditional?.BackgroundFor(cell.NumericValue) is { } conditionalBackground ? new SolidColorBrush(conditionalBackground) : cell.Background ?? Brushes.Transparent,
             Child = cellContent,
-            ClipToBounds = cell.Appearance is { Rotation: not 0 } or { ShrinkToFit: true },
+            ClipToBounds = cell.Appearance is { Rotation: not 0 } or { ShrinkToFit: true } or { HorizontalMode: "fill" },
         };
         if (filterButton is not null)
         {
@@ -2683,7 +2778,7 @@ public partial class SpreadsheetGrid : UserControl
                 annotatedContent.Children.Add(new Polygon
                 {
                     Points = new Points { new Point(0, 0), new Point(9, 0), new Point(9, 9) },
-                    Fill = Brushes.Gold,
+                    Fill = this.AllowStructuralEdits ? Brushes.Gold : Brushes.Firebrick,
                     HorizontalAlignment = HorizontalAlignment.Right,
                     VerticalAlignment = VerticalAlignment.Top,
                     IsHitTestVisible = false,
@@ -2719,13 +2814,13 @@ public partial class SpreadsheetGrid : UserControl
 
         // Re-render live as the active cell is edited via the formula bar / toolbar. A font-size
         // change can alter the row height, so that triggers a full rebuild instead.
-        this.calculatedCellRefreshes.Add((cell, border, () =>
+        void RefreshConditionalStyle()
         {
-            border.Background = this.FindCellValueRule(row, column, cell)?.Background is { } conditionalBackground ? new SolidColorBrush(conditionalBackground) : cell.Background ?? Brushes.Transparent;
-            if (spilling || dataBar is { ShowValue: false }) text.Inlines?.Clear();
-            else RenderInlines(text, cell, this.FindCellValueRule(row, column, cell));
-            if (barGrid is not null && dataBar is { } bar) SetBarFraction(barGrid, bar, cell);
-        }));
+            SheetCellValueRule? rule = this.FindCellValueRule(row, column, cell);
+            border.Background = rule?.BackgroundFor(cell.NumericValue) is { } background ? new SolidColorBrush(background) : cell.Background ?? Brushes.Transparent;
+            UpdateConditionalText(rule);
+        }
+        this.calculatedCellRefreshes.Add((cell, border, RefreshConditionalStyle));
         PropertyChangedEventHandler handler = (_, e) =>
         {
             if (border.Parent is null || !ReferenceEquals(this.sheet?.GetCell(new CellAddress(row, column)), cell)) return;
@@ -2754,18 +2849,7 @@ public partial class SpreadsheetGrid : UserControl
                         this.Rebuild();
                         break;
                     }
-                    if (dataBar is { ShowValue: false })
-                    {
-                        text.Inlines?.Clear();
-                    }
-                    else
-                    {
-                        RenderInlines(text, cell, this.FindCellValueRule(row, column, cell));
-                    }
-                    if (barGrid is not null && dataBar is { } bar)
-                    {
-                        SetBarFraction(barGrid, bar, cell);
-                    }
+                    RefreshConditionalStyle();
                     break;
                 case nameof(CellViewModel.TextAlignment):
                     text.TextAlignment = cell.TextAlignment;
@@ -2841,6 +2925,9 @@ public partial class SpreadsheetGrid : UserControl
         return null;
     }
 
+    private bool HasConditionalIcon(int row, int column) => this.sheet?.CellValueRules.Any(rule =>
+        rule.IconSet is not null && rule.Range.Contains(new CellAddress(row, column))) == true;
+
     private IBrush DataBarBrush(SheetDataBar bar)
     {
         if (!bar.Gradient)
@@ -2893,7 +2980,7 @@ public partial class SpreadsheetGrid : UserControl
         double fraction = bar.Max > bar.Min ? Math.Clamp((value - bar.Min) / (bar.Max - bar.Min), 0, 1) : 0;
         string f = fraction.ToString("0.####", CultureInfo.InvariantCulture);
         string rest = (1 - fraction).ToString("0.####", CultureInfo.InvariantCulture);
-        barGrid.ColumnDefinitions = new ColumnDefinitions($"{f}*,{rest}*");
+        barGrid.ColumnDefinitions = new ColumnDefinitions(bar.RightToLeft ? $"{rest}*,{f}*" : $"{f}*,{rest}*");
     }
 
     // Stacks the data bar behind the text within a cell.
@@ -2905,6 +2992,23 @@ public partial class SpreadsheetGrid : UserControl
         return grid;
     }
 
+    private static void SetConditionalIcon(TextBlock target, SheetCellValueRule rule, double value)
+    {
+        double[] thresholds = rule.IconThresholds;
+        int index = Math.Max(0, Array.FindLastIndex(thresholds, limit => value >= limit));
+        if (rule.ReverseIcons) index = Math.Max(0, thresholds.Length - 1 - index);
+        int band = thresholds.Length <= 1 ? 1 : (int)Math.Round(2.0 * index / (thresholds.Length - 1));
+        target.Text = rule.IconSet switch
+        {
+            "3TrafficLights1" => "●",
+            "3TrafficLights2" or "4TrafficLights" => "■",
+            "3Signs" => band == 0 ? "◆" : band == 1 ? "▲" : "●",
+            "3Flags" => "⚑",
+            _ => band == 0 ? "↓" : band == 1 ? "→" : "↑",
+        };
+        target.Foreground = band == 0 ? Brushes.IndianRed : band == 1 ? Brushes.Goldenrod : Brushes.SeaGreen;
+    }
+
     private void RenderInlines(TextBlock target, CellViewModel cell, SheetCellValueRule? valueRule = null)
     {
         target.Inlines ??= new InlineCollection();
@@ -2913,14 +3017,6 @@ public partial class SpreadsheetGrid : UserControl
         // otherwise TextBlock can clip it even though both decorations are present.
         target.Padding = cell.Underline && cell.Appearance?.DoubleUnderline == true
             ? new Thickness(0, 0, 0, Math.Ceiling(target.FontSize * 0.12)) : default;
-        if (valueRule?.IconSet is not null && cell.NumericValue is { } iconNumber)
-        {
-            double[] thresholds = valueRule.IconThresholds;
-            int icon = thresholds.Length >= 3 ? iconNumber >= thresholds[2] ? 2 : iconNumber >= thresholds[1] ? 1 : 0 : 1;
-            if (valueRule.ReverseIcons) icon = 2 - icon;
-            target.Inlines.Add(new Run(icon == 2 ? "↑ " : icon == 1 ? "→ " : "↓ ") { Foreground = icon == 2 ? Brushes.Green : icon == 1 ? Brushes.Goldenrod : Brushes.Red, FontWeight = FontWeight.Bold });
-            if (!valueRule.ShowValue) return;
-        }
         foreach (CellRun r in cell.EffectiveRuns)
         {
             if (string.IsNullOrEmpty(r.Text))
@@ -2928,6 +3024,22 @@ public partial class SpreadsheetGrid : UserControl
                 continue;
             }
             string display = r.Text;
+            if (target.Tag is double width && cell.Runs is null)
+            {
+                double measured = this.MeasureTextWidth(cell);
+                if (cell.Appearance?.HorizontalMode == "fill" && measured > 0)
+                {
+                    int repeats = (int)Math.Clamp(Math.Floor(width / measured), 1, 256);
+                    display = string.Concat(Enumerable.Repeat(display, repeats));
+                }
+                else if (cell.Appearance?.HorizontalMode == "distributed" && !cell.WrapText &&
+                    display.Split(' ', StringSplitOptions.RemoveEmptyEntries) is { Length: > 1 } words && width > measured)
+                {
+                    int spaces = (int)Math.Clamp(1 + (width - measured) / (words.Length - 1) /
+                        Math.Max(1, target.FontSize * 0.27), 1, 64);
+                    display = string.Join(new string('\u00A0', spaces), words);
+                }
+            }
             if (Formulas.NumberFormatter.AccountingPrefix(cell.NumberFormat) is { } symbol)
             {
                 int index = display.IndexOf(symbol, StringComparison.Ordinal);
@@ -2939,15 +3051,18 @@ public partial class SpreadsheetGrid : UserControl
                 FontWeight = (valueRule?.Bold ?? r.Bold) ? FontWeight.Bold : FontWeight.Normal,
                 FontStyle = r.Italic ? FontStyle.Italic : FontStyle.Normal,
             };
-            if (cell.Appearance?.Script is "superscript" or "subscript")
+            if (r.FontFamily is { } family) run.FontFamily = new FontFamily(family);
+            if (r.FontSize is { } size) run.FontSize = size * this.zoom;
+            string? script = cell.Runs is null ? cell.Appearance?.Script : r.Script;
+            if (script is "superscript" or "subscript")
             {
-                run.FontSize = target.FontSize * 0.7;
-                run.BaselineAlignment = cell.Appearance.Script == "superscript" ? BaselineAlignment.Superscript : BaselineAlignment.Subscript;
+                run.FontSize = (r.FontSize is { } points ? points * this.zoom : target.FontSize) * 0.7;
+                run.BaselineAlignment = script == "superscript" ? BaselineAlignment.Superscript : BaselineAlignment.Subscript;
             }
             if (r.Underline || r.Strikethrough || !string.IsNullOrWhiteSpace(cell.Hyperlink))
             {
                 TextDecorationCollection decorations = new();
-                if (r.Underline || !string.IsNullOrWhiteSpace(cell.Hyperlink))
+                if (r.Underline && cell.Appearance?.AccountingUnderline != true || !string.IsNullOrWhiteSpace(cell.Hyperlink))
                 {
                     if (cell.Appearance?.DoubleUnderline == true)
                     {
@@ -3024,6 +3139,7 @@ public partial class SpreadsheetGrid : UserControl
     // spans).
     private void UpdateSelection()
     {
+        this.frozenCells?.InvalidateVisual();
         if (this.sheet is null || this.spans is null || this.covered is null)
         {
             this.HideSelectionVisuals();
@@ -3293,7 +3409,7 @@ public partial class SpreadsheetGrid : UserControl
 
     private void InsertSelectedRows(int row, int count = 1)
     {
-        if (this.ReadOnly || this.sheet is null)
+        if (!this.AllowStructuralEdits || this.ReadOnly || this.sheet is null)
         {
             return;
         }
@@ -3305,7 +3421,7 @@ public partial class SpreadsheetGrid : UserControl
 
     private void DeleteSelectedRows(int row, int count = 1)
     {
-        if (this.ReadOnly || this.sheet is null)
+        if (!this.AllowStructuralEdits || this.ReadOnly || this.sheet is null)
         {
             return;
         }
@@ -3347,14 +3463,15 @@ public partial class SpreadsheetGrid : UserControl
         return menu;
     }
 
-    private void AddRowOutlineButton(Border header, int row)
+    private void AddOutlineButton(Border header, int index, bool isColumn)
     {
         if (this.sheet is not { } sheet) return;
-        SheetOutlineGroup? group = sheet.RowGroups.FirstOrDefault(g => (g.SummaryAfter ? g.Start + g.Count : Math.Max(0, g.Start - 1)) == row);
+        IReadOnlyList<SheetOutlineGroup> groups = isColumn ? sheet.ColumnGroups : sheet.RowGroups;
+        SheetOutlineGroup? group = groups.FirstOrDefault(g => (g.SummaryAfter ? g.Start + g.Count : Math.Max(0, g.Start - 1)) == index);
         if (group is null) return;
         Button toggle = new()
         {
-            Name = "RowOutlineToggle", Tag = group,
+            Name = isColumn ? "ColumnOutlineToggle" : "RowOutlineToggle", Tag = group,
             Content = new PathIcon
             {
                 Data = Geometry.Parse(group.Collapsed ? "M11 5H13V11H19V13H13V19H11V13H5V11H11Z" : "M5 11H19V13H5Z"),
@@ -3369,7 +3486,13 @@ public partial class SpreadsheetGrid : UserControl
             HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Center,
         };
         this.ApplyCompactButtonTheme(toggle);
-        toggle.Click += (_, e) => { sheet.ToggleRowGroup(group); this.Rebuild(); e.Handled = true; };
+        toggle.Click += (_, e) =>
+        {
+            if (isColumn) sheet.ToggleColumnGroup(group);
+            else sheet.ToggleRowGroup(group);
+            this.Rebuild();
+            e.Handled = true;
+        };
         Control? label = header.Child;
         header.Child = null;
         header.Child = label is null ? toggle : Layered(label, toggle);
@@ -3451,7 +3574,7 @@ public partial class SpreadsheetGrid : UserControl
 
     private void SortColumn(int column, int headerRow, bool descending)
     {
-        if (this.ReadOnly || this.sheet is null)
+        if (!this.AllowStructuralEdits || this.ReadOnly || this.sheet is null)
         {
             return;
         }
@@ -3463,7 +3586,7 @@ public partial class SpreadsheetGrid : UserControl
 
     private void FilterColumn(int column, string? value, int headerRow)
     {
-        if (this.ReadOnly || this.sheet is null)
+        if (!this.AllowStructuralEdits || this.ReadOnly || this.sheet is null)
         {
             return;
         }
@@ -3806,18 +3929,21 @@ public partial class SpreadsheetGrid : UserControl
         menu.Items.Add(this.CreateMergeMenu());
         menu.Items.Add(this.CreateBordersMenu());
         Add(Get(S.HyperlinkMenu), () => _ = this.EditHyperlinkAsync());
-        menu.Items.Add(new Separator());
-        Add(Get(S.InsertRowAbove), () => this.InsertSelectedRows(this.SelectionRange.Row, this.SelectionRange.RowSpan));
-        Add(Get(S.DeleteRow), () => this.DeleteSelectedRows(this.SelectionRange.Row, this.SelectionRange.RowSpan));
-        menu.Items.Add(new Separator());
-        Add(Get(S.FilterColumnToValue), () =>
+        if (this.AllowStructuralEdits)
         {
-            if (this.sheet is { } sheet)
+            menu.Items.Add(new Separator());
+            Add(Get(S.InsertRowAbove), () => this.InsertSelectedRows(this.SelectionRange.Row, this.SelectionRange.RowSpan));
+            Add(Get(S.DeleteRow), () => this.DeleteSelectedRows(this.SelectionRange.Row, this.SelectionRange.RowSpan));
+            menu.Items.Add(new Separator());
+            Add(Get(S.FilterColumnToValue), () =>
             {
-                CellAddress address = sheet.ActiveCell;
-                this.FilterColumn(address.Column, sheet.GetCell(address)?.DisplayText ?? string.Empty, sheet.LikelyHeaderRow());
-            }
-        });
+                if (this.sheet is { } sheet)
+                {
+                    CellAddress address = sheet.ActiveCell;
+                    this.FilterColumn(address.Column, sheet.GetCell(address)?.DisplayText ?? string.Empty, sheet.LikelyHeaderRow());
+                }
+            });
+        }
         this.ConfigureReadOnlyMenu(menu, copy);
         return menu;
     }

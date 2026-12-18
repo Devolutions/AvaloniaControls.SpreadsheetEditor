@@ -27,6 +27,14 @@ public partial class MainWindow : Window
         Patterns = new[] { "*.tsv", "*.csv", "*.txt" },
     };
 
+    private static readonly FilePickerFileType LegacyExcelFiles = new(
+        EditorText.Get(EditorString.ExcelFileFilter).Replace(".xlsx", ".xls", StringComparison.Ordinal))
+    {
+        Patterns = new[] { "*.xls" },
+        MimeTypes = new[] { "application/vnd.ms-excel" },
+        AppleUniformTypeIdentifiers = new[] { "com.microsoft.excel.xls" },
+    };
+
     private static readonly FilePickerFileType PdfFiles = new(EditorText.Get(EditorString.PdfFileFilter))
     {
         Patterns = new[] { "*.pdf" },
@@ -36,6 +44,9 @@ public partial class MainWindow : Window
 
     private static bool IsXlsx(string name) =>
         name.EndsWith(".xlsx", StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsXls(string name) =>
+        name.EndsWith(".xls", StringComparison.OrdinalIgnoreCase);
 
     private IStorageFile? currentFile;
 
@@ -127,7 +138,7 @@ public partial class MainWindow : Window
             {
                 Title = EditorText.Get(EditorString.OpenSpreadsheetTitle),
                 AllowMultiple = false,
-                FileTypeFilter = new[] { ExcelFiles, TextFiles },
+                FileTypeFilter = new[] { ExcelFiles, LegacyExcelFiles, TextFiles },
             });
 
             if (files.Count == 0)
@@ -142,10 +153,15 @@ public partial class MainWindow : Window
             {
                 await this.Editor.OpenXlsxAsync(stream);
             }
+            else if (IsXls(file.Name))
+            {
+                await this.Editor.OpenXlsAsync(stream);
+            }
             else
             {
                 using StreamReader reader = new(stream);
                 string text = await reader.ReadToEndAsync();
+                this.Editor.NewSheet(this.Editor.InitialRowCount, this.Editor.InitialColumnCount);
                 this.Editor.LoadRows(SpreadsheetFile.Parse(text, SpreadsheetFile.DelimiterFor(file.Name)));
             }
 
@@ -166,7 +182,14 @@ public partial class MainWindow : Window
             return;
         }
 
-        await this.WriteTo(this.currentFile);
+        try
+        {
+            await this.WriteTo(this.currentFile);
+        }
+        catch (Exception ex)
+        {
+            await this.ShowError(EditorText.Get(EditorString.SaveFailed), ex.Message);
+        }
     }
 
     private async void OnSaveAs(object? sender, RoutedEventArgs e) => await this.SaveAs();
@@ -175,12 +198,13 @@ public partial class MainWindow : Window
     {
         try
         {
+            bool nativeXls = this.Editor.HasXlsSource;
             IStorageFile? file = await this.StorageProvider.SaveFilePickerAsync(new FilePickerSaveOptions
             {
                 Title = EditorText.Get(EditorString.SaveSpreadsheetTitle),
-                DefaultExtension = "xlsx",
-                SuggestedFileName = EditorText.Get(EditorString.SampleSheetXlsxName),
-                FileTypeChoices = new[] { ExcelFiles, TextFiles },
+                DefaultExtension = nativeXls ? "xls" : "xlsx",
+                SuggestedFileName = nativeXls ? this.currentFile?.Name : EditorText.Get(EditorString.SampleSheetXlsxName),
+                FileTypeChoices = nativeXls ? new[] { LegacyExcelFiles } : new[] { ExcelFiles, TextFiles },
             });
 
             if (file is null)
@@ -200,9 +224,21 @@ public partial class MainWindow : Window
 
     private async Task WriteTo(IStorageFile file)
     {
+        bool nativeXls = this.Editor.HasXlsSource;
+        if (nativeXls != IsXls(file.Name))
+        {
+            throw new InvalidOperationException(EditorText.Get(EditorString.ExcelFileFilter)
+                .Replace(".xlsx", nativeXls ? ".xls" : ".xlsx", StringComparison.Ordinal));
+        }
         // Build the full file content first.
         byte[] bytes;
-        if (IsXlsx(file.Name))
+        if (nativeXls)
+        {
+            using MemoryStream buffer = new();
+            await this.Editor.SaveXlsAsync(buffer);
+            bytes = buffer.ToArray();
+        }
+        else if (IsXlsx(file.Name))
         {
             using MemoryStream buffer = new();
             await this.Editor.SaveXlsxAsync(buffer);
@@ -219,7 +255,23 @@ public partial class MainWindow : Window
         string? localPath = file.TryGetLocalPath();
         if (localPath is not null)
         {
-            await File.WriteAllBytesAsync(localPath, bytes);
+            if (nativeXls)
+            {
+                string temporaryFile = Path.Combine(Path.GetDirectoryName(localPath)!, $".{Guid.NewGuid():N}.tmp");
+                try
+                {
+                    await File.WriteAllBytesAsync(temporaryFile, bytes);
+                    File.Move(temporaryFile, localPath, overwrite: true);
+                }
+                finally
+                {
+                    File.Delete(temporaryFile);
+                }
+            }
+            else
+            {
+                await File.WriteAllBytesAsync(localPath, bytes);
+            }
             return;
         }
 

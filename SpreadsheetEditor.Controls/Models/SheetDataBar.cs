@@ -19,4 +19,6 @@ public sealed class SheetDataBar
 
     // Standard Excel data bars use a left-to-right gradient unless a solid fill is requested.
     public bool Gradient { get; init; } = true;
+    public bool RightToLeft { get; init; }
+    public int Priority { get; init; }
 }

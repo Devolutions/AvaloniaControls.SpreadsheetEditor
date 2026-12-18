@@ -1,5 +1,6 @@
 namespace SpreadsheetEditor.Controls.Models;
 
+using System.Collections.Generic;
 using Avalonia.Media;
 using global::SpreadsheetEditor.Controls.Formulas;
 
@@ -27,6 +28,7 @@ public readonly record struct CellData(
 {
     public bool WrapText { get; init; }
     public CellAppearance? Appearance { get; init; }
+    public IReadOnlyList<CellRun>? RichText { get; init; }
 
     // The unformatted cached result keeps numbers, text, booleans and errors distinct on save.
     public CellValue? FormulaValue { get; init; }

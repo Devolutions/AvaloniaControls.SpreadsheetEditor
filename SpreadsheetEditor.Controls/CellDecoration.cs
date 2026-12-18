@@ -1,14 +1,20 @@
 namespace SpreadsheetEditor.Controls;
 
 using System;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Media;
+using Avalonia.Media.Imaging;
+using Avalonia.Platform;
 using global::SpreadsheetEditor.Controls.Models;
 
 // A single lightweight drawing for patterns and border styles, rather than one control per line.
 internal sealed class CellDecoration(CellAppearance appearance, double zoom, bool fill) : Control
 {
+    private static readonly ConditionalWeakTable<CellFill, WriteableBitmap> PatternBitmaps = new();
+
     public override void Render(DrawingContext context)
     {
         base.Render(context);
@@ -28,28 +34,19 @@ internal sealed class CellDecoration(CellAppearance appearance, double zoom, boo
                 context.DrawRectangle(gradient, null, rect);
                 return;
             }
-            context.DrawRectangle(new SolidColorBrush(style.Background ?? Colors.White), null, rect);
-            IBrush brush = new SolidColorBrush(style.Foreground ?? Colors.Gray);
-            Pen pen = new(brush, Math.Max(0.5, zoom));
-            double step = (style.Pattern is "gray125" ? 8 : style.Pattern is "gray0625" ? 12 : 5) * zoom;
-            using (context.PushClip(rect))
+            if (style.Pattern == "solid")
             {
-                if (style.Pattern is "gray125" or "gray0625")
-                {
-                    for (double y = 0; y < rect.Height; y += step)
-                    {
-                        for (double x = 0; x < rect.Width; x += step)
-                        {
-                            context.DrawRectangle(brush, null, new Rect(x, y, zoom, zoom));
-                        }
-                    }
-                }
-                else
-                {
-                    for (double x = 0; x < rect.Width; x += step) context.DrawLine(pen, new Point(x, 0), new Point(x, rect.Height));
-                    for (double y = 0; y < rect.Height; y += step) context.DrawLine(pen, new Point(0, y), new Point(rect.Width, y));
-                }
+                context.DrawRectangle(new SolidColorBrush(style.Foreground ?? style.Background ?? Colors.White), null, rect);
+                return;
             }
+            if (style.Pattern is null or "none") return;
+            ImageBrush tile = new(PatternBitmaps.GetValue(style, CreatePattern))
+            {
+                TileMode = TileMode.Tile,
+                DestinationRect = new RelativeRect(0, 0, zoom * 8, zoom * 8, RelativeUnit.Absolute),
+            };
+            using (context.PushRenderOptions(new RenderOptions { BitmapInterpolationMode = BitmapInterpolationMode.None }))
+                context.DrawRectangle(tile, null, rect);
             return;
         }
         void Edge(CellEdge? edge, Point start, Point end, Vector inward)
@@ -62,6 +59,7 @@ internal sealed class CellDecoration(CellAppearance appearance, double zoom, boo
                 "dotted" => DashStyle.Dot,
                 "dashDot" or "mediumDashDot" => DashStyle.DashDot,
                 "dashDotDot" or "mediumDashDotDot" => DashStyle.DashDotDot,
+                "slantedDashDot" => DashStyle.DashDot,
                 _ => null,
             };
             Pen pen = new(new SolidColorBrush(edge.Color), width, dash);
@@ -73,7 +71,50 @@ internal sealed class CellDecoration(CellAppearance appearance, double zoom, boo
         Edge(appearance.Right, rect.TopRight, rect.BottomRight, new Vector(-1, 0));
         Edge(appearance.Top, rect.TopLeft, rect.TopRight, new Vector(0, 1));
         Edge(appearance.Bottom, rect.BottomLeft, rect.BottomRight, new Vector(0, -1));
+        Edge(appearance.DiagonalUp, rect.BottomLeft, rect.TopRight, default);
+        Edge(appearance.DiagonalDown, rect.TopLeft, rect.BottomRight, default);
     }
+
+    private static WriteableBitmap CreatePattern(CellFill fill)
+    {
+        const int size = 8;
+        WriteableBitmap bitmap = new(new PixelSize(size, size), new Vector(96, 96), PixelFormat.Bgra8888, AlphaFormat.Opaque);
+        using ILockedFramebuffer pixels = bitmap.Lock();
+        int fore = ToPixel(fill.Foreground ?? Colors.Black);
+        int back = ToPixel(fill.Background ?? Colors.White);
+        int[] row = new int[size];
+        for (int y = 0; y < size; y++)
+        {
+            for (int x = 0; x < size; x++)
+                row[x] = PatternPixel(fill.Pattern, x, y) ? fore : back;
+            Marshal.Copy(row, 0, pixels.Address + y * pixels.RowBytes, size);
+        }
+        return bitmap;
+    }
+
+    private static int ToPixel(Color color) => unchecked((int)(0xFF000000u | (uint)color.R << 16 | (uint)color.G << 8 | color.B));
+
+    internal static bool PatternPixel(string? pattern, int x, int y) => pattern switch
+    {
+        "gray0625" => x % 4 == 0 && y % 4 == 0,
+        "gray125" => y % 2 == 0 && (x + y) % 4 == 0,
+        "lightGray" => x % 2 == 0 && y % 2 == 0,
+        "mediumGray" => (x + y) % 2 == 0,
+        "darkGray" => x % 2 != 0 || y % 2 != 0,
+        "darkHorizontal" => y % 4 < 2,
+        "darkVertical" => x % 4 < 2,
+        "lightHorizontal" => y % 4 == 0,
+        "lightVertical" => x % 4 == 0,
+        "darkDown" => (x - y + 8) % 4 < 2,
+        "darkUp" => (x + y) % 4 < 2,
+        "lightDown" => (x - y + 8) % 4 == 0,
+        "lightUp" => (x + y) % 4 == 0,
+        "darkGrid" => (x / 2 + y / 2) % 2 == 0,
+        "lightGrid" => x % 4 == 0 || y % 4 == 0,
+        "darkTrellis" => x % 4 < 2 || y % 4 < 2,
+        "lightTrellis" => (x - y + 8) % 4 == 0 || (x + y) % 4 == 0,
+        _ => false,
+    };
 
     protected override Type StyleKeyOverride => typeof(Control);
 }

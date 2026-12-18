@@ -11,7 +11,7 @@ using Avalonia.Media;
 // The chart package's BarSeries is vertical. Keep horizontal Excel bars horizontal without
 // rotating the control (which would rotate labels and break pointer/layout coordinates).
 internal sealed class HorizontalBarChart(IReadOnlyList<string> categories, IReadOnlyList<ChartSeriesData> series,
-    bool stacked, string? title, bool legend) : Control
+    bool stacked, string? title, bool legend, Color? titleColor) : Control
 {
     private static readonly Color[] Palette = { Color.Parse("#4472C4"), Color.Parse("#ED7D31"), Color.Parse("#A5A5A5"), Color.Parse("#FFC000"), Color.Parse("#5B9BD5") };
 
@@ -23,8 +23,9 @@ internal sealed class HorizontalBarChart(IReadOnlyList<string> categories, IRead
         void Text(string text, double x, double y, double size = 10, bool bold = false)
         {
             FormattedText formatted = new(text, CultureInfo.InvariantCulture, FlowDirection.LeftToRight,
-                new Typeface(FontFamily.Default, FontStyle.Normal, bold ? FontWeight.Bold : FontWeight.Normal), size, Brushes.Black);
-            context.DrawText(formatted, new Point(x, y));
+                new Typeface(FontFamily.Default, FontStyle.Normal, bold ? FontWeight.Bold : FontWeight.Normal), size,
+                bold && titleColor is { } color ? new SolidColorBrush(color) : Brushes.Black);
+            context.DrawText(formatted, new Point(bold ? (width - formatted.Width) / 2 : x, y));
         }
         if (!string.IsNullOrWhiteSpace(title)) Text(title, 12, 3, 12, true);
         double top = string.IsNullOrWhiteSpace(title) ? 8 : 25;
@@ -50,7 +51,7 @@ internal sealed class HorizontalBarChart(IReadOnlyList<string> categories, IRead
         using (context.PushClip(new Rect(0, top, width, Math.Max(1, bottom - top))))
         for (int i = 0; i < categories.Count; i++)
         {
-            double y = top + i * rowHeight;
+            double y = top + (categories.Count - 1 - i) * rowHeight;
             Text(categories[i], 3, y + Math.Max(0, (rowHeight - 12) / 2), Math.Min(10, rowHeight));
             double positive = 0, negative = 0;
             for (int s = 0; s < series.Count; s++)

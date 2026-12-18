@@ -87,6 +87,16 @@ For headless / non-UI use, the readers/writers are also available directly via
 `SpreadsheetEditor.Controls.Xlsx.XlsxFile` (`ReadWorkbook`/`Read`/`Write`) returning the library's
 `SheetData` model.
 
+### Excel 97–2003 workbooks
+
+Use `OpenXlsAsync(Stream)` and `SaveXlsAsync(Stream)` for an existing binary `.xls` file.
+Synchronous hosts can use `OpenXls(Stream)` and `SaveXls(Stream)`. `HasXlsSource` identifies
+an editor backed by an original `.xls` workbook.
+
+Native saving applies cell values, formulas, common formatting, comments, hyperlinks, and layout
+edits to the original workbook. Imported XLS chart, drawing, AutoFilter, and pivot definitions are
+preserved for display. Serialize to a buffer or temporary file before replacing the original file on disk.
+
 ## Printing (cross-platform)
 
 Avalonia has no built-in print API, so the control offers two portable routes — both work on

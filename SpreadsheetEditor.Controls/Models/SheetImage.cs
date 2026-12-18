@@ -20,3 +20,10 @@ public sealed class SheetImage
 
     public required byte[] Data { get; init; }
 }
+
+public sealed record SheetShape(
+    int Row, int Column, double OffsetX, double OffsetY, double Width, double Height,
+    Avalonia.Media.Color? Fill, Avalonia.Media.Color? Border, string Text)
+{
+    public Avalonia.Media.Color? TextColor { get; init; }
+}

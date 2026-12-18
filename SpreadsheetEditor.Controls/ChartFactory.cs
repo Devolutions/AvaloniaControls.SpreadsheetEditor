@@ -15,6 +15,7 @@ public sealed record ChartSeriesData(string Title, IReadOnlyList<double> Values)
     public ChartKind? Kind { get; init; }
     public bool SecondaryAxis { get; init; }
     public Color? Color { get; init; }
+    internal ChartMarker? Marker { get; init; }
 }
 
 // Builds an Avalonia Pro chart control from extracted spreadsheet data. Isolated here (and wrapped in
@@ -99,9 +100,9 @@ public static class ChartFactory
         {
             Control chart = kind switch
             {
-                ChartKind.Pie or ChartKind.Donut => BuildPie(categories, series[0], width, height, donut: kind == ChartKind.Donut, legend),
+                ChartKind.Pie or ChartKind.Donut => BuildPie(categories, series[0], width, height, donut: kind == ChartKind.Donut, legend, showDataLabels, options),
                 ChartKind.Radar => BuildRadar(categories, series, width, height, legend),
-                ChartKind.Bar or ChartKind.StackedBar when options?.HorizontalBars == true => new HorizontalBarChart(categories, series, kind == ChartKind.StackedBar, title, legend) { Width = width, Height = height },
+                ChartKind.Bar or ChartKind.StackedBar when options?.HorizontalBars == true => new HorizontalBarChart(categories, series, kind == ChartKind.StackedBar, title, legend, options.TitleColor) { Width = width, Height = height },
                 _ => BuildCartesian(kind, categories, series, width, height, showDataLabels, legend, valueFormat, axisMin, axisMax, axisStep, options),
             };
             if (chart is ChartBase cb)
@@ -111,6 +112,7 @@ public static class ChartFactory
                 if (!string.IsNullOrWhiteSpace(title))
                 {
                     cb.Title = title;
+                    if (options?.TitleColor is { } color) cb.Foreground = new SolidColorBrush(color);
                 }
 
                 // The sub-builders set ShowLegend; the position must be set explicitly or the control
@@ -211,6 +213,14 @@ public static class ChartFactory
             cs.ValuePath = nameof(ChartPoint.Value);
             cs.YAxisPosition = series[i].SecondaryAxis ? YAxisPosition.Secondary : YAxisPosition.Primary;
             cs.Title = series[i].Title;
+            if (series[i].Marker is { } marker)
+            {
+                cs.ShowMarkers = true;
+                cs.MarkerShape = marker.Shape;
+                cs.MarkerSize = marker.Size;
+                cs.MarkerFill = marker.Fill is { } fill ? new SolidColorBrush(fill) : Brushes.Transparent;
+                cs.MarkerStroke = marker.Stroke is { } stroke ? new SolidColorBrush(stroke) : Brushes.Transparent;
+            }
             if (labelsFit)
             {
                 cs.ShowLabels = true;
@@ -242,13 +252,14 @@ public static class ChartFactory
         _ => new LineSeries { Stroke = brush, StrokeThickness = 2, ShowMarkers = false },
     };
 
-    private static Control BuildPie(IReadOnlyList<string> categories, ChartSeriesData series, double width, double height, bool donut, bool showLegend)
+    private static Control BuildPie(IReadOnlyList<string> categories, ChartSeriesData series, double width, double height,
+        bool donut, bool showLegend, bool showLabels, SheetChart? options)
     {
         PieChart chart = new() { Width = width, Height = height, ShowLegend = showLegend, InnerRadiusFactor = donut ? 0.5 : 0 };
         List<ChartPoint> points = Points(categories, series.Values);
         for (int i = 0; i < points.Count; i++)
         {
-            points[i].Brush = PaletteBrush(i); // colour each slice
+            points[i].Brush = options?.SliceColors?.TryGetValue(i, out Color color) == true ? new SolidColorBrush(color) : PaletteBrush(i);
         }
 
         chart.Series.Add(new PieSeries
@@ -257,6 +268,8 @@ public static class ChartFactory
             ValuePath = nameof(ChartPoint.Value),
             LabelPath = nameof(ChartPoint.Category),
             PointBrushPath = nameof(ChartPoint.Brush),
+            ShowLabels = options?.PieLabelsAsPercentage is null || showLabels,
+            SliceLabelFormat = options?.PieLabelsAsPercentage == false ? PieLabelFormat.Value : PieLabelFormat.Percentage,
         });
         return chart;
     }

@@ -3,6 +3,7 @@ namespace SpreadsheetEditor.Controls;
 using System;
 using System.Collections.Generic;
 using System.ComponentModel;
+using System.Linq;
 
 using Avalonia;
 using Avalonia.Controls;
@@ -52,9 +53,13 @@ public partial class SpreadsheetGrid
         rowSpan == 1 && columnSpan == 1 &&
         cell.Appearance is not { Rotation: not 0 } and not { Indent: > 0 } and not { ShrinkToFit: true } and
             not { Script: not null } and not { Fill: not null } and not { Left: not null } and
-            not { Right: not null } and not { Top: not null } and not { Bottom: not null } &&
+            not { Right: not null } and not { Top: not null } and not { Bottom: not null } and
+            not { DiagonalUp: not null } and not { DiagonalDown: not null } and not { HorizontalMode: not null } and
+            not { AccountingUnderline: true } &&
         string.IsNullOrWhiteSpace(cell.Comment) && string.IsNullOrWhiteSpace(cell.Hyperlink) &&
         this.FindDataBar(row, column) is null && this.sheet?.FilterHeaderRange(row, column) is null &&
+        this.sheet?.PivotHeaders.Contains(new CellAddress(row, column)) != true &&
+        !this.HasConditionalIcon(row, column) &&
         Formulas.NumberFormatter.AccountingPrefix(cell.NumberFormat) is null;
 
     private Control? ReuseCell(CellViewModel cell, int row, int column, int rowSpan, int columnSpan, bool spilling, bool omitRightBorder)
@@ -245,9 +250,9 @@ public partial class SpreadsheetGrid
             else this.text.FontFamily = this.owner.CellFontFamily(cell.FontFamily);
             this.text.TextAlignment = cell.TextAlignment;
             this.text.Foreground = this.owner.cellText;
-            this.Border.BorderBrush = this.owner.sheetGridLine;
+            this.Border.BorderBrush = this.owner.CellGridLine;
             this.Border.BorderThickness = new Thickness(0, 0, this.omitRightBorder ? 0 : 1, 1);
-            this.Border.Background = (rule?.Background ?? cell.BackgroundColor) is { } color ? this.owner.CellBrush(color) : Brushes.Transparent;
+            this.Border.Background = (rule?.BackgroundFor(cell.NumericValue) ?? cell.BackgroundColor) is { } color ? this.owner.CellBrush(color) : Brushes.Transparent;
             if (this.spilling)
             {
                 this.text.Inlines?.Clear();

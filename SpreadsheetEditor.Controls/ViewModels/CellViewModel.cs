@@ -101,7 +101,7 @@ public partial class CellViewModel : ObservableObject
 
     public double? NumericValue => this.IsFormula
         ? this.CachedNumericValue
-        : double.TryParse(this.Text, NumberStyles.Any, CultureInfo.InvariantCulture, out double value)
+        : this.NumberFormat != "@" && double.TryParse(this.Text, NumberStyles.Any, CultureInfo.InvariantCulture, out double value)
             ? value : null;
 
     // Bulk row sorting relocates formulas and their already-correct cached values together. The
@@ -131,7 +131,7 @@ public partial class CellViewModel : ObservableObject
                 return this.ComputedValue ?? string.Empty;
             }
 
-            if (this.NumberFormat is { } fmt &&
+            if (this.NumberFormat is { } fmt && fmt != "@" &&
                 double.TryParse(this.Text, NumberStyles.Any, CultureInfo.InvariantCulture, out double n))
             {
                 return NumberFormatter.Format(n, fmt);
@@ -259,13 +259,13 @@ public partial class CellViewModel : ObservableObject
     private void ApplyToWholeCell(Func<CellRun, CellRun> transform, Action setFlag)
     {
         setFlag();
-        if (this.IsFormula)
+        if (this.IsFormula || this.runs is null)
         {
-            // formula display uses the flags directly (EffectiveRuns ignores runs)
+            // Plain and formula cells render from their whole-cell format.
             return;
         }
 
-        this.SetRichRuns(this.EffectiveRuns.Select(transform).ToList());
+        this.SetRichRuns(this.runs.Select(transform).ToList());
     }
 
     // In-cell plain typing flattens any mixed-run formatting; whole-cell flag changes re-render.
@@ -326,7 +326,10 @@ public partial class CellViewModel : ObservableObject
             this.Hyperlink,
             this.CommentAuthor,
             this.IsFormula ? this.CachedNumericValue : null)
-        { WrapText = this.WrapText, Appearance = this.Appearance, FormulaValue = this.IsFormula ? this.CachedFormulaValue : null };
+        {
+            WrapText = this.WrapText, Appearance = this.Appearance, RichText = this.runs,
+            FormulaValue = this.IsFormula ? this.CachedFormulaValue : null,
+        };
 
     public void ApplyData(CellData data)
     {
@@ -354,6 +357,7 @@ public partial class CellViewModel : ObservableObject
             ? data.FormulaResult ?? (this.CachedFormulaValue is { Kind: CellValueKind.Number } numeric
                 ? NumberFormatter.Format(numeric.Number, data.NumberFormat) : this.CachedFormulaValue?.Display())
             : null;
+        this.runs = data.RichText?.ToList();
         this.OnPropertyChanged(nameof(this.EffectiveRuns));
     }
 }

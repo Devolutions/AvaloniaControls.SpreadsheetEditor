@@ -12,12 +12,16 @@ public sealed record CellAppearance
     public int Indent { get; init; }
     public bool ShrinkToFit { get; init; }
     public bool DoubleUnderline { get; init; }
+    public bool AccountingUnderline { get; init; }
     public string? Script { get; init; }
+    public string? HorizontalMode { get; init; }
     public bool Locked { get; init; } = true;
     public CellEdge? Left { get; init; }
     public CellEdge? Right { get; init; }
     public CellEdge? Top { get; init; }
     public CellEdge? Bottom { get; init; }
+    public CellEdge? DiagonalUp { get; init; }
+    public CellEdge? DiagonalDown { get; init; }
     public CellFill? Fill { get; init; }
 }
 

@@ -45,6 +45,7 @@ public sealed class SheetData
     public IReadOnlyList<SheetTable> Tables { get; init; } = new List<SheetTable>();
 
     public IReadOnlyList<SheetColumnFilter> ColumnFilters { get; init; } = new List<SheetColumnFilter>();
+    internal IReadOnlyList<int> LegacyFilteredColumns { get; init; } = System.Array.Empty<int>();
 
     // Zero-based row indices hidden by filtering (or hidden in the source workbook).
     public IReadOnlyList<int> HiddenRows { get; init; } = new List<int>();
@@ -56,6 +57,11 @@ public sealed class SheetData
     public IReadOnlyList<int> HiddenColumns { get; init; } = new List<int>();
     public IReadOnlyList<SheetOutlineGroup> RowGroups { get; init; } = new List<SheetOutlineGroup>();
     public IReadOnlyList<SheetOutlineGroup> ColumnGroups { get; init; } = new List<SheetOutlineGroup>();
+    public bool ShowGridLines { get; init; } = true;
+    public int FrozenRows { get; init; }
+    public int FrozenColumns { get; init; }
+    public IReadOnlyList<CellAddress> PivotHeaders { get; init; } = System.Array.Empty<CellAddress>();
+    public IReadOnlyList<SheetShape> Shapes { get; init; } = System.Array.Empty<SheetShape>();
     // Kept verbatim so saving cannot remove a password/hash or relax protection permissions.
     public string? ProtectionXml { get; init; }
 }

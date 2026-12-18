@@ -24,7 +24,7 @@ public partial class SpreadsheetViewModel
                     if (referenced.CachedFormulaValue is { } cached) return cached;
                     if (referenced.NumericValue is { } n) return CellValue.FromNumber(n);
                     return CellValue.FromText(referenced.DisplayText);
-                });
+                }) { CurrentCell = new CellAddress(row, column) };
                 CellValue result = evaluator.Eval(FormulaParser.Parse(adjusted));
                 return result.Kind == CellValueKind.Boolean ? result.Boolean : result.TryAsNumber(out double n) && n != 0;
             }
@@ -35,6 +35,6 @@ public partial class SpreadsheetViewModel
             bool equal = cell.DisplayText.Equals(text, StringComparison.OrdinalIgnoreCase);
             return rule.Comparison == CellValueComparison.NotEqual ? !equal : equal;
         }
-        return cell.NumericValue is { } number && (rule.IconSet is not null || rule.Matches(number));
+        return cell.NumericValue is { } number && (rule.IconSet is not null || rule.ColorScale is not null || rule.Matches(number));
     }
 }

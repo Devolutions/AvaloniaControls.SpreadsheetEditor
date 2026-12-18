@@ -4,6 +4,7 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Globalization;
+using System.Linq;
 using System.Text.RegularExpressions;
 using Avalonia.Media;
 using ExcelNumberFormat;
@@ -13,13 +14,58 @@ using ExcelNumberFormat;
 public static class NumberFormatter
 {
     private static readonly ConcurrentDictionary<string, NumberFormat> Formats = new(StringComparer.Ordinal);
+    private static readonly ConcurrentDictionary<string, int> DecimalPlaces = new(StringComparer.Ordinal);
 
     public static string Format(double value, string? code)
     {
         if (string.IsNullOrWhiteSpace(code) || code.Equals("General", StringComparison.OrdinalIgnoreCase) || !double.IsFinite(value))
             return value.ToString("0.##########", CultureInfo.InvariantCulture);
         NumberFormat format = Formats.GetOrAdd(code, static c => new NumberFormat(c));
-        return format.IsValid ? format.Format(value, CultureInfo.InvariantCulture) : value.ToString(CultureInfo.InvariantCulture);
+        if (!format.IsValid)
+            return value.ToString(CultureInfo.InvariantCulture);
+        try
+        {
+            if (code.Contains('.') && value != 0)
+            {
+                int places = DecimalPlaces.GetOrAdd(code, static mask => DecimalPrecision(mask));
+                if (places >= 0)
+                {
+                    double away = Math.Round(value, places, MidpointRounding.AwayFromZero);
+                    if (away != Math.Round(value, places, MidpointRounding.ToEven)) value = away;
+                }
+            }
+            string display = format.Format(value, CultureInfo.InvariantCulture);
+            // Excel's zero date prints Saturday for weekday formats in the 1900 date system.
+            if (value == 0 && code.Contains("ddd", StringComparison.OrdinalIgnoreCase))
+            {
+                display = Regex.Replace(display, @"\bMonday\b", "Saturday");
+                display = Regex.Replace(display, @"\bMon\b", "Sat");
+            }
+            return display;
+        }
+        catch (OverflowException) when (value == 0)
+        {
+            // ExcelNumberFormat calculates the exponent with log10. Zero has no logarithm.
+            List<string> sections = SplitSections(code);
+            string section = sections.Count > 2 ? sections[2] : sections[0];
+            Match scientific = Regex.Match(section, @"^(?:\[[^\]]+\])*(?<format>[#0]+(?:\.[#0]+)?[Ee][+-]0+)$");
+            return scientific.Success ? value.ToString(scientific.Groups["format"].Value, CultureInfo.InvariantCulture) : "0";
+        }
+    }
+
+    private static int DecimalPrecision(string mask)
+    {
+        int? precision = null;
+        foreach (string section in SplitSections(mask).Take(2))
+        {
+            string tokens = Regex.Replace(section, @"\[[^\]]*\]|""[^""]*""|\\.", string.Empty);
+            Match match = Regex.Match(tokens, @"^[#0,()\-+$ €]*\.(?<digits>[#0]+)[#0() $€]*$");
+            if (!match.Success || match.Groups["digits"].Length > 15) return -1;
+            int digits = match.Groups["digits"].Length;
+            if (precision is { } previous && previous != digits) return -1;
+            precision = digits;
+        }
+        return precision ?? -1;
     }
 
     public static Color? Foreground(double value, string? code)

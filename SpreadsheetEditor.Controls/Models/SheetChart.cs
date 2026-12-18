@@ -16,6 +16,9 @@ public enum ChartLegendPosition { None, Left, Right, Top, Bottom }
 // A rectangular cell range (0-based, inclusive spans).
 public readonly record struct CellRange(int Row, int Column, int RowSpan, int ColumnSpan)
 {
+    internal bool Contains(CellAddress address) => address.Row >= this.Row && address.Row < this.Row + this.RowSpan &&
+        address.Column >= this.Column && address.Column < this.Column + this.ColumnSpan;
+
     // The A1-style label, e.g. "B6:G10" (or "B6" for a single cell).
     public string ToA1()
     {
@@ -114,6 +117,7 @@ public sealed record ChartSeriesSpec
     public ChartKind? Kind { get; init; }
     public bool SecondaryAxis { get; init; }
     public Avalonia.Media.Color? Color { get; init; }
+    internal ChartMarker? Marker { get; init; }
 
     // The first range — for callers that only need an anchor/representative range.
     public CellRange PrimaryRange => this.Ranges.Count > 0 ? this.Ranges[0] : new CellRange(0, 0, 0, 0);
@@ -150,6 +154,9 @@ public sealed record ChartSeriesSpec
 public sealed class SheetChart
 {
     internal string? SourceXml { get; init; }
+    internal IReadOnlyDictionary<int, Avalonia.Media.Color>? SliceColors { get; init; }
+    internal bool? PieLabelsAsPercentage { get; init; }
+    internal Avalonia.Media.Color? TitleColor { get; init; }
     public bool HorizontalBars { get; init; }
     public string? ValueAxisTitle { get; init; }
     public string? SecondaryAxisTitle { get; init; }
@@ -246,3 +253,6 @@ public sealed class SheetChart
         this.Height = height;
     }
 }
+
+internal sealed record ChartMarker(Avalonia.Controls.Charts.MarkerShape Shape, double Size,
+    Avalonia.Media.Color? Fill, Avalonia.Media.Color? Stroke);
